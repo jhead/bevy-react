@@ -141,7 +141,7 @@ function App(): ReactNode {
       {screen === 'credits' && (
         <Panel
           title="Credits"
-          body="bevy-react — React UI renderer for Bevy."
+          body="bevy-react renders React UI in Bevy."
           onBack={() => setScreen('main')}
         />
       )}

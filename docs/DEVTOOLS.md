@@ -1,6 +1,6 @@
 # Inspect a React UI
 
-Use the [gallery](../examples/gallery/) for local development. Its Bevy host enables the `devtools` feature, which opens a JSON WebSocket on `127.0.0.1:8098`. Snapshots may contain UI data. Keep the inspector disabled in player builds.
+Use the [gallery](../examples/gallery/) for local development. Run `cargo run -p gallery --features devtools` to open a JSON WebSocket on `127.0.0.1:8098`. Snapshots may contain UI data. Keep the inspector disabled in player builds.
 
 | Feature | Inspector |
 | --- | --- |

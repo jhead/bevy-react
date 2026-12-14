@@ -30,7 +30,7 @@ export function Select<T extends string = string>({
   options,
   onChange,
   disabled = false,
-  placeholder = "Select…",
+  placeholder = "Select...",
   style,
   menuStyle,
   optionStyle,
@@ -85,9 +85,13 @@ export function Select<T extends string = string>({
         }}
       >
         <Text style={{ fontSize: 16, color: "#ffffff" }}>{display}</Text>
-        <Text style={{ fontSize: 12, color: "#aaaaaa" }}>
-          {open ? "▲" : "▼"}
-        </Text>
+        <Node
+          style={{
+            width: 8, height: 8, borderRight: 2, borderBottom: 2,
+            borderColor: "#aaaaaa", rotate: open ? 225 : 45,
+            translateY: open ? 2 : -2, pointerEvents: "none",
+          }}
+        />
       </Button>
       {open ? (
         <Node style={menu}>

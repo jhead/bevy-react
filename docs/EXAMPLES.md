@@ -25,6 +25,8 @@ Pick a row. Run the UI command in one terminal, then the game command in another
 | [Settings](../examples/forms/ui/src/App.tsx) | [HUD](../examples/hud/ui/src/App.tsx) |
 | ![Settings form](media/forms.png) | ![Player health and score](media/hud.png) |
 
+[![Component gallery with the available controls](media/gallery.png)](../examples/gallery/)
+
 ## Run without Vite
 
 Build the selected UI before compiling the release binary. For example, to run the HUD with an embedded UI, use these commands.

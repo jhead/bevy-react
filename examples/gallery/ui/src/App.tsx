@@ -205,7 +205,7 @@ function InputsSection(): ReactNode {
         style={{ width: '100%' }}
       />
       <Text style={{ fontSize: 12, color: '#8888aa', marginTop: 8 }}>
-        name={name || '(empty)'} · role={role}
+        name={name || '(empty)'} | role={role}
       </Text>
     </Section>
   )
@@ -319,7 +319,7 @@ function App(): ReactNode {
         Component Gallery
       </Text>
       <Text style={{ fontSize: 13, color: '#888888', marginBottom: 16 }}>
-        Storybook-style samples — buttons, text, inputs, slider, checkbox, layout
+        Buttons, text, inputs, sliders, checkboxes and layout
       </Text>
 
       <Node style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 8 }}>

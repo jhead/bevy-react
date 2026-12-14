@@ -124,7 +124,7 @@ function App(): ReactNode {
           }}
         />
         <Text style={{ fontSize: 12, color: '#8899aa', marginLeft: 8 }}>
-          ECS store → useResource
+          ECS store to useResource
         </Text>
       </Node>
     </Node>

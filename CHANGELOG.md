@@ -12,12 +12,12 @@ The Rust crate and TypeScript package are in development. Their manifest version
 - Vite hot reload and release bundles loaded from embedded source, Bevy assets or a native file.
 - Counter, menu, forms, HUD and gallery examples, with [build instructions](docs/EXAMPLES.md).
 - Workspace dependency locks, crate documentation and integration checks using built React bundles.
-
 - Per-root startup status and retry support, typed themes and primary window subscriptions.
 - Native grid tracks, inherited typography and opacity, transforms and nine-slice backgrounds.
 
 ### Changed
 
+- The gallery inspector is opt-in. Use `cargo run -p gallery --features devtools` to enable the local WebSocket.
 - Style animation tracks are now internal. Use style props and transitions in place of the former low-level `ColorAnim` and `FloatAnim` types.
 - The built-in error overlay appears by default in debug builds. Enable `error-overlay` to show it in release builds.
 - The renderer uses React 19.1+ within React 19 as a peer dependency. See [version support](docs/BEVY_VERSION.md).

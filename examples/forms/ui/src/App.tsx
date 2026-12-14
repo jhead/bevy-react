@@ -81,7 +81,7 @@ function App(): ReactNode {
           marginBottom: 24,
         }}
       >
-        Forms example — TextInput, Checkbox, Slider, Select
+        Text input, checkboxes, slider and dropdown
       </Text>
 
       <Node

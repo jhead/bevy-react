@@ -75,7 +75,13 @@ export function Checkbox({
         }}
       >
         {checked ? (
-          <Text style={{ fontSize: 14, color: "#ffffff" }}>✓</Text>
+          <Node
+            style={{
+              width: 6, height: 11, borderRight: 2, borderBottom: 2,
+              borderColor: "#ffffff", rotate: 45, translateY: -1,
+              pointerEvents: "none",
+            }}
+          />
         ) : null}
       </bevy-checkbox>
       {label != null && label !== "" ? (

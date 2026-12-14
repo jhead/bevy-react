@@ -30,6 +30,17 @@ impl Deref for JsClientResource {
     }
 }
 
+// Headless hosts and tests can drop the Bevy World without sending AppExit.
+// Keep this guard separate from the cloneable public resource.
+#[derive(Resource)]
+struct ShutdownOnDrop(JsEngineClient);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
 /// Visible Bevy-side error state for JS script/module/console/uncaught failures,
 /// React reports, and native engine panic restarts.
 ///
@@ -88,7 +99,8 @@ impl Plugin for JsPlugin {
 
         let client = engine.start().unwrap();
 
-        app.insert_resource(JsClientResource(client))
+        app.insert_resource(ShutdownOnDrop(client.clone()))
+            .insert_resource(JsClientResource(client))
             .init_resource::<JsRuntimeError>()
             .add_systems(
                 Update,

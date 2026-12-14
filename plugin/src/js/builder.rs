@@ -59,6 +59,7 @@ impl JsEngineBuilder {
         JsEngineBuilder {
             extensions: vec![],
             client: JsEngineClient {
+                stopped: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 sender,
                 #[cfg(not(target_arch = "wasm32"))]

@@ -1,10 +1,13 @@
 #[cfg(target_arch = "wasm32")]
 use std::collections::VecDeque;
-use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::js::error_report::JsErrorReporter;
 use crate::js::{JsCommand, JsEngineExtension};
@@ -16,10 +19,11 @@ use crate::js::{JsCommand, JsEngineExtension};
 /// driven by Bevy's frame update — no dedicated thread, no polling loop.
 #[derive(Clone)]
 pub struct JsEngineClient {
+    pub(crate) stopped: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) sender: mpsc::Sender<JsCommand>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) flush_pending: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) flush_pending: Arc<AtomicBool>,
 
     /// Key into the thread-local driver registry.
     #[cfg(target_arch = "wasm32")]
@@ -50,15 +54,10 @@ impl JsEngineClient {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn flush_event_loop(&self) {
         // A busy worker only needs one wakeup, even if many frames elapsed.
-        if self
-            .flush_pending
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+        if self.flush_pending.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Err(e) = self.sender.send(JsCommand::FlushEventLoop) {
-            log::warn!("Failed to send flush event loop command: {e}");
-        }
+        self.submit(JsCommand::FlushEventLoop);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -66,96 +65,57 @@ impl JsEngineClient {
         super::engine_wasm::pump(self);
     }
 
-    /// Load an ES module by name and source.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn load_esm_module(&self, name: impl Into<String>, source: impl Into<String>) {
-        if let Err(e) = self.sender.send(JsCommand::LoadEsmModule {
-            name: name.into(),
-            source: source.into(),
-        }) {
-            log::error!("Failed to send load ESM module command: {e}");
+    fn submit(&self, command: JsCommand) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sender.send(command).is_err() && !self.stopped.load(Ordering::Acquire) {
+            log::error!("JavaScript worker disconnected");
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(mut queue) = self.queue.lock()
+            && !self.stopped.load(Ordering::Acquire)
+        {
+            queue.push_back(command);
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    /// Load an ES module by name and source.
     pub fn load_esm_module(&self, name: impl Into<String>, source: impl Into<String>) {
-        let Ok(mut q) = self.queue.lock() else {
-            log::error!("JS command queue mutex poisoned during load_esm_module");
-            return;
-        };
-        q.push_back(JsCommand::LoadEsmModule {
+        self.submit(JsCommand::LoadEsmModule {
             name: name.into(),
             source: source.into(),
         });
     }
 
     /// Drop all cached ESM modules so the next import re-fetches / re-parses.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_esm_module_cache(&self) {
-        if let Err(e) = self.sender.send(JsCommand::ClearEsmModuleCache) {
-            log::error!("Failed to send clear ESM module cache command: {e}");
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub fn clear_esm_module_cache(&self) {
-        let Ok(mut q) = self.queue.lock() else {
-            log::error!("JS command queue mutex poisoned during clear_esm_module_cache");
-            return;
-        };
-        q.push_back(JsCommand::ClearEsmModuleCache);
+        self.submit(JsCommand::ClearEsmModuleCache);
     }
 
     /// Keep the Vite client alive so each reload shares the same socket.
     pub(crate) fn reload_vite_modules(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = self.sender.send(JsCommand::ReloadViteModules);
-        #[cfg(target_arch = "wasm32")]
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.push_back(JsCommand::ReloadViteModules);
-        }
+        self.submit(JsCommand::ReloadViteModules);
     }
 
     /// Execute a JS script.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn execute(&self, source: impl Into<String>) {
-        if let Err(e) = self.sender.send(JsCommand::Execute {
-            source: source.into(),
-        }) {
-            log::error!("Failed to send execute command: {e}");
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub fn execute(&self, source: impl Into<String>) {
-        let Ok(mut q) = self.queue.lock() else {
-            log::error!("JS command queue mutex poisoned during execute");
-            return;
-        };
-        q.push_back(JsCommand::Execute {
+        self.submit(JsCommand::Execute {
             source: source.into(),
         });
     }
 
     /// Register an extension with the JS engine.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn register_extension(&self, extension: Arc<Box<dyn JsEngineExtension>>) {
-        if let Err(e) = self.sender.send(JsCommand::RegisterExtension { extension }) {
-            log::error!("Failed to send register extension command: {e}");
-        }
+        self.submit(JsCommand::RegisterExtension { extension });
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub fn register_extension(&self, extension: Arc<Box<dyn JsEngineExtension>>) {
-        let Ok(mut q) = self.queue.lock() else {
-            log::error!("JS command queue mutex poisoned during register_extension");
-            return;
-        };
-        q.push_back(JsCommand::RegisterExtension { extension });
-    }
-
-    /// Shutdown the JS engine.
+    /// Stop this engine once. Late commands from all handles are discarded.
     pub fn shutdown(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = self.sender.send(JsCommand::Shutdown);
@@ -233,5 +193,24 @@ pub(super) mod wasm {
             }
             JsCommand::FlushEventLoop | JsCommand::Shutdown => {}
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    #[test]
+    fn shutdown_discards_late_frames_and_commands_on_all_handles() {
+        let engine = crate::js::JsEngineBuilder::new().build().unwrap();
+        let other = engine.client.clone();
+        engine.client.shutdown();
+        other.flush_event_loop();
+        other.execute("throw new Error()");
+        other.shutdown();
+        assert!(matches!(
+            engine.receiver.try_recv(),
+            Ok(JsCommand::Shutdown)
+        ));
+        assert!(engine.receiver.try_recv().is_err());
     }
 }

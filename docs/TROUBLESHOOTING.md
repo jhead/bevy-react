@@ -1,59 +1,35 @@
 # Troubleshooting
 
-## Errors appear in-game
+## The game window opens without a panel
 
-`JsPlugin` shows a built-in **error overlay** whenever the JS engine reports a
-failure into `JsRuntimeError`. That includes:
+1. Check that the app adds `DefaultPlugins`, then `js_bevy::JsPlugin` and `ReactPlugin`. Provide a camera and give the root enough space.
+2. For development, start Vite on the port used by `ViteDevSource` (default 5173). The examples use `src/main.tsx`. Set it explicitly when starting from the default source.
+3. Verify that the entry module default-exports `createBevyApp(<App />)`. If hooks fail, check that Vite deduplicates React and both packages use [compatible versions](BEVY_VERSION.md).
+4. For a release, rebuild the renderer and [the UI bundle](BUILD.md) before recompiling the host. Check for imports that require [browser APIs](BOA_COMPAT.md).
+5. Review the game logs or inspect `Res<bevy_react::js_bevy::JsRuntimeError>`. A missing asset should also be investigated through Bevy's asset loading logs.
 
-- `console.error`
-- Uncaught promise rejections
-- Script / module / job failures
-- React render failures (`BevyErrorBoundary` / `__react_report_error`)
+## An error appears in the game
 
-The overlay is a high `GlobalZIndex` Bevy UI panel with the message and stack.
-Dismiss it with the **Dismiss** button or **Escape**.
+`JsPlugin` displays an overlay in debug builds. Release builds keep the error resource and hide the overlay unless you enable the `error-overlay` Cargo feature. Use a separate game-owned fallback for players.
 
-You can also read `Res<JsRuntimeError>` yourself if you want a custom UI.
+`JsRuntimeError.last_error` contains the latest reported message, source and optional stack. Sources include script or module errors, failed jobs, unhandled rejections, `console.error` and exceptions reported by React's error boundary. The **Dismiss** button and **Escape** clear the message. Dismissing it does not repair the failing component.
 
-### How to trigger it
+Watch `ReactMountStatus` on each `ReactRoot` to show a game-owned fallback. It starts at `Loading`, becomes `Mounted` when the app accepts a render request, and changes to `Failed(message)` on asset, import, or root render errors. A mounted root can still be waiting for layout. Keep diagnostic messages out of player-facing screens.
 
-Throw from a React component (or call `reportErrorToHost`):
+For a script retry, replace the failed source and insert `ReactDirtyFlag` on that root. For missing assets, correct the asset and reload it through Bevy's asset server. Inside a React tree, `<BevyErrorBoundary fallback={<Text>Panel unavailable</Text>}>` can replace just the failed subtree.
+
+To test error reporting, temporarily render a component that throws.
 
 ```tsx
-function Boom() {
-  throw new Error("intentional failure");
+function FailingPanel(): never {
+  throw new Error("Intentional UI failure");
 }
 ```
 
-Or from an async module load path — failed `import()` / missing default export
-already logs via `console.error` and feeds the same overlay.
+When a native engine panic causes a context restart, `engine_generation` changes and the plugin schedules a remount. React-local state can be lost. Keep persistent values in game resources.
 
-### What stacks look like
+## A stack trace points at generated JavaScript
 
-Stacks are enriched when possible:
+The examples enable Vite source maps. When a frame includes a script location, the host checks `sourceMappingURL` and then the corresponding `.map` file. HTTP source maps require the `fetch` feature on native targets. The host caches decoded maps. A function name alone does not contain enough information to recover a source location.
 
-- Prefer Boa’s `Display` / shadow-stack frames (`at name (url:line:col)`) when
-  the VM attached a backtrace
-- Fall back to JS `Error.stack` when present
-- Append current VM call frames via `CallFrame::position()` (path + line/col
-  for Vite-loaded modules)
-- React also includes a `Component stack:` section from the error boundary
-
-Bare function-name frames (no location) still cannot be symbolicated.
-
-### Source maps
-
-Examples enable Vite `sourcemap: true`. When a frame includes
-`url:line:column`, the host:
-
-1. Canonicalizes the URL (fixes Path-collapsed `http:/`, strips `?t=` HMR query)
-2. Fetches the script and honours `//# sourceMappingURL=` (relative, absolute,
-   or `data:` inline maps)
-3. Falls back to `{url}.map`
-4. Caches decoded maps per URL for the process lifetime
-
-Requires the crate `fetch` feature for `http(s)` Vite URLs (`file://` always
-works). See `plugin/src/js/sourcemap_enrich.rs`.
-
-**Remaining gap:** if Boa only reports a function name with no path, there is
-nothing to map. Prefer throwing real `Error`s so the VM attaches locations.
+See [source map handling](../plugin/src/js/sourcemap_enrich.rs) and [DevTools](DEVTOOLS.md) for more context.

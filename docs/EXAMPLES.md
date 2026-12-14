@@ -1,75 +1,39 @@
 # Examples
 
-Screenshots live in [`docs/media/`](media/). Regenerate them with:
+Each example pairs a Bevy host in `src/main.rs` with a React app in `ui/src/`. From the repository root, install dependencies and build the renderer once.
 
-```bash
-./scripts/capture-example-screenshots.sh
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter bevy-react build
 ```
 
-## Available
+Pick a row. Run the UI command in one terminal, then the game command in another. Start one Vite server at a time on port 5173.
 
-### Demo (`examples/demo/`)
+| Example | Start Vite | Run Bevy | Try it |
+| --- | --- | --- | --- |
+| [Demo](../examples/demo/) | `pnpm --dir examples/demo/ui dev` | `cargo run -p demo` | Change the counter, type text, edit the UI |
+| [Menu](../examples/menu/) | `pnpm --dir examples/menu/ui dev` | `cargo run -p menu` | Switch between Play, Options and Credits |
+| [Forms](../examples/forms/) | `pnpm --dir examples/forms/ui dev` | `cargo run -p forms` | Edit settings, validate fields, adjust a slider |
+| [HUD](../examples/hud/) | `pnpm --dir examples/hud/ui dev` | `cargo run -p hud` | Add score and heal via the [data bridge](BRIDGE.md) |
+| [Gallery](../examples/gallery/) | `pnpm --dir examples/gallery/ui dev` | `cargo run -p gallery` | Browse controls and [inspect entities](DEVTOOLS.md) |
 
-![Demo screenshot](media/demo.png)
+## Screenshots
 
-End-to-end Bevy + Vite + TypeScript sample:
+| [Counter and text input](../examples/demo/ui/src/App.tsx) | [Main menu](../examples/menu/ui/src/App.tsx) |
+| --- | --- |
+| ![Demo counter and input](media/demo.png) | ![Menu navigation](media/menu.png) |
+| [Settings](../examples/forms/ui/src/App.tsx) | [HUD](../examples/hud/ui/src/App.tsx) |
+| ![Settings form](media/forms.png) | ![Player health and score](media/hud.png) |
 
-- Spawns a `ReactBundle` covering the right half of the window
-- Loads the UI from the Vite dev server with HMR
-- Exercises basic components and style props
+## Run without Vite
 
-See [examples/demo/README.md](../examples/demo/README.md) and [GETTING_STARTED.md](GETTING_STARTED.md).
+Build the selected UI before compiling the release binary. For example, to run the HUD with an embedded UI, use these commands.
 
-### Menu (`examples/menu/`)
-
-![Menu screenshot](media/menu.png)
-
-Full-screen menu with panel navigation (Play / Options / Credits) and hover/press feedback via `useInteraction`.
-
-```bash
-cd examples/menu/ui && pnpm install --ignore-scripts && pnpm dev
-cargo run --manifest-path examples/menu/Cargo.toml
+```sh
+pnpm --dir examples/hud/ui build
+cargo run --release -p hud
 ```
 
-See [examples/menu/README.md](../examples/menu/README.md).
+For other examples, change `hud` in both commands. To build every UI at once, use `pnpm --filter "./examples/*/ui" run build` after building the renderer. See [packaging](BUILD.md) and [interactive checks](DEMO_SMOKE.md).
 
-### Forms / settings (`examples/forms/`)
-
-![Forms screenshot](media/forms.png)
-
-Settings panel exercising `TextInput` (caret/selection/clipboard), `Checkbox`, `Slider`, and `Select`, plus light client-side validation.
-
-```bash
-cd examples/forms/ui && pnpm install --ignore-scripts && pnpm dev
-cargo run --manifest-path examples/forms/Cargo.toml
-```
-
-See [examples/forms/README.md](../examples/forms/README.md).
-
-### HUD (`examples/hud/`)
-
-![HUD screenshot](media/hud.png)
-
-Game-state binding via [`ReactBridge`](BRIDGE.md): Rust ticks HP/score and publishes on a channel; React reads with `useBridgeState` and can call `add_score` through `callNative`.
-
-```bash
-cd examples/hud/ui && pnpm install --ignore-scripts && pnpm dev
-cargo run --manifest-path examples/hud/Cargo.toml
-```
-
-See [examples/hud/README.md](../examples/hud/README.md).
-
-### Gallery (`examples/gallery/`)
-
-Poor-man's Storybook: buttons, text, TextInput, Select, Slider, Checkbox, ProgressBar, and layout samples. Enables the `devtools` feature (WS bridge on `:8098`).
-
-```bash
-cd examples/gallery/ui && pnpm install --ignore-scripts && pnpm dev
-cargo run --manifest-path examples/gallery/Cargo.toml
-```
-
-See [examples/gallery/README.md](../examples/gallery/README.md) and [DEVTOOLS.md](DEVTOOLS.md).
-
-## Planned
-
-Additional examples are tracked under Epic 8 in [PROJECT_PLAN.md](PROJECT_PLAN.md).
+On a machine with a display, `./scripts/capture-example-screenshots.sh` refreshes the example images in [media](media/).

@@ -1,68 +1,35 @@
 # Contributing
 
-Thanks for interest in `bevy-react`. The project is early and moving quickly; please read this before opening PRs.
+Start with [the demo](examples/demo/) or [the architecture guide](docs/ARCHITECTURE.md). Use the repository root for these commands.
 
-## Status
+## Local setup
 
-This is an active prototype. Please treat the public API as unstable. The roadmap lives in [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) — prefer aligning with the bridge-first priority stack (typed game-state bridge, host-side interaction styling, Bevy headless widgets) over drive-by polish.
+Install Rust 1.90 or newer with rustfmt and Clippy, Node.js 22.12+ and pnpm 10. Linux builds of the graphical examples need [Bevy's platform dependencies](https://github.com/bevyengine/bevy/blob/v0.17.3/docs/linux_dependencies.md).
 
-## Development setup
-
-### Rust plugin
-
-```bash
-cargo build --manifest-path plugin/Cargo.toml
-cargo test --manifest-path plugin/Cargo.toml
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter bevy-react build
+pnpm --filter bevy-react test
+cargo test --locked -p bevy_react
 ```
 
-### TypeScript package
+Use `pnpm --filter bevy-react dev` to rebuild the shared renderer as you edit it. To try a change in a game window, follow [Examples](docs/EXAMPLES.md). For a headless check of the built bundles, run `./scripts/demo-smoke.sh`.
 
-```bash
-cd packages/bevy-react
-pnpm install
-pnpm build
-```
+## Where code lives
 
-### Demo (end-to-end)
+| Directory | Purpose |
+| --- | --- |
+| [plugin/src/react](plugin/src/react/) | Bevy systems, rendering, input, styles and bridge |
+| [plugin/src/js](plugin/src/js/) and [js_bevy](plugin/src/js_bevy/) | Boa runtime and Bevy integration |
+| [packages/bevy-react](packages/bevy-react/) | React reconciler, components and TypeScript hooks |
+| [packages/bridge-types](packages/bridge-types/) | Generated HUD bindings |
+| [examples](examples/) | Paired Rust and TypeScript apps |
 
-Terminal 1 — Vite UI:
+## Before submitting a change
 
-```bash
-cd examples/demo/ui
-pnpm install --ignore-scripts
-pnpm dev
-```
+- Add a regression test for the behavior. For a style change, check creation, updates and clearing a property against Bevy components.
+- Update the relevant guides and API docs. Run `./scripts/generate-bridge-types.sh` for HUD schema changes.
+- Run [the relevant checks](docs/TESTING.md), including `cargo fmt --all --check`. Commit dependency lockfile updates when dependencies change.
+- Describe the change, tested platforms and any remaining limitations. For visual changes, include screenshots or steps to reproduce in an example.
 
-Terminal 2 — Bevy host:
-
-```bash
-cargo run --manifest-path examples/demo/Cargo.toml
-```
-
-## Repo layout
-
-| Path | Role |
-|---|---|
-| `plugin/` | Rust crate (`bevy_react`) |
-| `packages/bevy-react/` | npm package / reconciler |
-| `examples/demo/` | Working Bevy + Vite example |
-| `docs/` | Architecture, style props, roadmap |
-
-## Guidelines
-
-- Prefer small, focused changes with a clear roadmap priority link when possible.
-- Match existing style; don't add drive-by refactors.
-- Don't leave dead code behind when replacing behavior.
-- Avoid unnecessary fallback / silent-error paths — fail clearly when contracts break.
-- Update docs when you change supported style props, public APIs, or architecture.
-- Packages are not published yet; do not bump for a crates.io/npm release unless that is the explicit goal.
-
-## Pull requests
-
-1. Describe the problem and the approach.
-2. Note which roadmap priority (if any) the change advances.
-3. Include how you tested (unit test, demo click-through, WASM build, etc.).
-
-## License
-
-By contributing, you agree that your contributions are licensed under the MIT License (see [LICENSE](LICENSE)).
+The project is [MIT licensed](LICENSE). Contributions use the same license.

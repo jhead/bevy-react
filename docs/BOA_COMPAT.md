@@ -1,25 +1,20 @@
-# Boa / JS compatibility notes
+# JavaScript in Boa
 
-bevy-react runs app code inside [Boa](https://github.com/boa-dev/boa), not a browser.
-Many Web/Node APIs are missing or partial. Prefer portable JS.
+The game embeds [Boa](https://github.com/boa-dev/boa). Use portable JavaScript and the native UI components. Code that measures DOM elements, reads stylesheets or imports Node.js built-ins will need a different implementation.
 
-## Known gaps
+| API | Behavior |
+| --- | --- |
+| `setTimeout`, `setInterval`, promises | The engine advances queued work on frame ticks and commands. Callback timing depends on the game loop. |
+| `requestAnimationFrame` | A timer shim approximates a frame. It has no guarantee of display synchronization. |
+| `MessageChannel` | Scheduler shim backed by timers |
+| `fetch` | Asynchronous HTTP when the `fetch` feature is enabled |
+| `WebSocket` | Native targets with the `websocket` feature |
+| `console` | Forwarded to Rust logging. Errors can populate `JsRuntimeError`. |
+| Locale formatting | Fallbacks for common date, time and number formatting. Check output if your game depends on localization. |
+| `navigator.clipboard` | Unavailable. The text input uses an in-process clipboard. |
+| `window` | Alias and minimal development shims only |
+| `document` | Unavailable |
 
-| API | Status | Notes |
-|-----|--------|--------|
-| `setTimeout` / `setInterval` / `rAF` | Shimmed | Via `boa_runtime` timers + rAF→setTimeout |
-| `MessageChannel` | Shimmed | React scheduler |
-| `fetch` | Feature-gated | Enable crate `fetch` feature |
-| `console.*` | Forwarded | Rust `log` + `JsRuntimeError` (in-game overlay via `JsPlugin`) |
-| `Date#toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` | **Shimmed fallback** | Boa Intl is unimplemented; shims use ISO / simple time |
-| `Intl.*` | Minimal stub | `DateTimeFormat` / `NumberFormat` fallbacks only |
-| `navigator.clipboard` | Missing | TextInput uses in-process clipboard |
-| DOM (`document`, `window` layout, etc.) | N/A | No DOM — use bevy-react host components |
+Use [the bridge](BRIDGE.md) to access game services. Test third-party packages in a [built bundle](BUILD.md), including module initialization. A TypeScript or Vite build can succeed even when a package assumes browser globals at runtime.
 
-## Guidance
-
-- Avoid `toLocaleString` options that need full ICU; the shim is best-effort.
-- Do not assume `window`/`document` beyond the tiny location/process shims.
-- Prefer `ReactBridge` / `callNative` for game state instead of inventing globals.
-
-If you hit a `"Function Unimplemented"` error from Boa, file it here or add a shim in `plugin/src/react/shim.rs`.
+The [job executor](../plugin/src/js/jobs.rs) advances pending asynchronous jobs on native and WASM targets. A single long-running JavaScript callback can still delay other work. Keep handlers short, and avoid treating the runtime as an isolation boundary for untrusted code.

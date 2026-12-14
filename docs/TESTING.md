@@ -1,76 +1,66 @@
 # Testing
 
-How to run the automated checks for this repo (Epic 7).
+Run commands from the repository root with the [supported toolchains](BEVY_VERSION.md). The workspace shares one Rust lockfile and one pnpm lockfile. By default, Cargo selects the plugin crate. Use `-p` to select an example.
 
-## TypeScript (`packages/bevy-react`)
+## Start with the full UI path
 
-Uses [Vitest](https://vitest.dev/) with mocked `__react_*` globals (see `tests/mockReactGlobals.ts`).
-
-```bash
-cd packages/bevy-react
-pnpm install   # from repo root also works via the workspace
-pnpm test      # vitest run
-pnpm test:watch
-pnpm build     # tsc → dist/
+```sh
+./scripts/demo-smoke.sh
 ```
 
-Reconciler tests live under `packages/bevy-react/tests/` (outside `src/` so they are not emitted by `tsc`). Coverage includes:
+This headless script installs locked dependencies, builds and tests the TypeScript renderer, builds all five example UIs and runs [the production bundle tests](../plugin/tests/production_readiness.rs). They mount actual JavaScript modules in Boa, exercise two independent bundles and check a late-mounted HUD through both render paths. The script also starts a temporary loopback Vite server and checks that the demo remounts twice on a single WebSocket connection.
 
-- Mount / append / clear-container sequences
-- Unmount (`remove_child` + `destroy_node`)
-- Prop updates and no-op when unchanged
-- Keyed reorder (`append_child` move-to-end) and mid-list `insert_before`
-- Subtree destroy on update; list shuffle with duplicate destroy (removeChild + detachDeletedInstance)
+The built-bundle tests are ignored during normal `cargo test` runs because the generated JavaScript is absent from a fresh checkout. Once the bundles exist, rerun them directly with the following command.
 
-Pass a fresh `instanceMap` into `createBevyReconciler` (per-root maps; see `roots.ts`).
+```sh
+cargo test --locked -p bevy_react --features binary_ops --test production_readiness -- --ignored
+```
 
-## Rust (`plugin`)
+Synthetic clicks enter the event queue after picking. Use [interactive checks](DEMO_SMOKE.md) for real input, visual output and performance.
 
-```bash
-# Native unit / integration tests
-cargo test --manifest-path plugin/Cargo.toml
+## Rust checks
 
-# Message-handling smoke only (public API, headless MinimalPlugins)
-cargo test --manifest-path plugin/Cargo.toml --test message_handling
+```sh
+cargo fmt --all --check
+cargo test --locked -p bevy_react
+cargo test --locked -p bevy_react --no-default-features
+cargo test --locked -p bevy_react --all-features
+cargo clippy --locked -p bevy_react --all-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked -p bevy_react --all-features --no-deps
+cargo test --locked -p hud
+```
 
-# Lint (also run in CI)
-cargo clippy --manifest-path plugin/Cargo.toml --all-targets -- -D warnings
+The default test command includes doctests. The HUD tests verify that the TypeScript bindings match the Rust source. [Regenerate](BRIDGE.md#generate-typescript-bindings) them after a schema change.
 
-# WASM compile check (fetch feature only; websocket is native-only)
+After building the example UIs, check release compilation with `cargo check --locked --workspace --release`. Checking the packaged crate with `cargo package --locked -p bevy_react` expects a clean working tree.
+
+## TypeScript checks
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter bevy-react build
+pnpm --filter bevy-react test
+pnpm --filter "./examples/*/ui" run build
+```
+
+The [Vitest suites](../packages/bevy-react/tests/) exercise the reconciler against mocked host functions, the protocol codec, bridge calls, text editing and style field names. Use [style contract tests](../plugin/tests/style_contract.rs) for the Bevy components created by the renderer. Use the built-bundle tests above for behavior that crosses the JavaScript and Rust boundary.
+
+## WebAssembly
+
+```sh
 rustup target add wasm32-unknown-unknown
-cargo build --manifest-path plugin/Cargo.toml \
-  --target wasm32-unknown-unknown \
-  --no-default-features --features fetch
+cargo install wasm-bindgen-cli --version 0.2.106 --locked --debug
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner cargo test --locked -p bevy_react --target wasm32-unknown-unknown --no-default-features --features fetch --test wasm
 ```
 
-| Suite | Location | What it covers |
-|-------|----------|----------------|
-| Message-handling integration | `plugin/tests/message_handling.rs` | Public `ReactClient` → `process_react_messages` → ECS (create/append, update, insert_before, destroy, clear) |
-| Epic A unit checks | `plugin/src/react/message_tests.rs` | Destroy subtree, backgroundColor clear, double-destroy idempotent |
-| Style unit tests | `plugin/src/react/style.rs` `#[cfg(test)]` | Partial parse/style coverage (Epic 2 owns expansions) |
+## Continuous integration
 
-## Demo UI (`examples/demo/ui`)
+The [workflow](../.github/workflows/ci.yml) runs on pull requests and pushes to `main`, and can be started manually.
 
-```bash
-cd examples/demo/ui
-pnpm install --ignore-scripts
-pnpm build
-```
-
-## CI
-
-GitHub Actions workflow: `.github/workflows/ci.yml`
-
-| Job | What it runs |
-|-----|----------------|
-| `rust-native` | `cargo test` + `cargo clippy` in `plugin/` |
-| `rust-wasm` | `cargo build --target wasm32-unknown-unknown --no-default-features --features fetch` |
-| `bevy-react-ts` | `pnpm build` + `pnpm test` for `packages/bevy-react` |
-| `demo-ui` | `pnpm build` for `examples/demo/ui` |
-
-## Not covered yet
-
-- Headless Bevy + Boa + React counter end-to-end (RPC→ECS smoke exists; full JS path still open)
-- Shared TS/Rust style-schema sync test (Epic 1)
-- Full `style.rs` coverage (Epic 2)
-- Hot-path benchmarks (Epic 7)
+| Job | Coverage |
+| --- | --- |
+| Native | Rust stable on Linux, macOS and Windows, plus Rust 1.90 and the no-default-features configuration on Linux |
+| Quality | Workspace formatting, all-feature Clippy, strict Rust docs, tests and packaged crate verification |
+| WASM | Fetch-enabled cross-build and Node execution of timers, cancellation and shutdown |
+| Renderer | Headless production and Vite smoke tests plus an isolated npm consumer on React 19.1 |
+| Examples | Built UIs, HUD binding freshness and embedded release hosts |

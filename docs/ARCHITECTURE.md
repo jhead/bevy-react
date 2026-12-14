@@ -1,85 +1,47 @@
-# Architecture
+# How a React update reaches Bevy
 
-`bevy-react` is a custom React renderer for Bevy UI. It embeds the [Boa](https://github.com/boa-dev/boa) JavaScript engine in a Bevy plugin, runs React inside that engine, and translates reconciler operations into Bevy ECS mutations.
+React runs in Boa. Bevy owns the UI entities, layout, picking and drawing. A React host instance identifies an entity by its node ID and root ID. The TypeScript renderer never mutates the world directly.
 
-This document summarizes the design described in [CLAUDE.md](../CLAUDE.md) and the gaps tracked in [PROJECT_PLAN.md](PROJECT_PLAN.md).
+```text
+React component
+    │  reconciliation
+    ▼
+Host mutations ────► ReactClient ────► Bevy UI entities
+                                           │
+React handlers ◄──── ReactEventQueue ◄─────┘ input
 
-## Two-runtime bridge
-
-```
-┌─────────────────────────────┐         ┌──────────────────────────────┐
-│  JS / React (Boa)           │         │  Rust / Bevy                 │
-│                             │  RPC    │                              │
-│  createBevyApp / render     │ ──────► │  ReactClientProto messages   │
-│  react-reconciler host      │         │  process_react_messages      │
-│  __react_* native fns       │ ◄────── │  Interaction / keyboard      │
-│                             │ events  │  → synthetic JS events       │
-└─────────────────────────────┘         └──────────────────────────────┘
+React hooks ◄─────── ReactBridge ◄───────── ECS snapshots
+callNative ─────────► ReactBridge ────────► game commands
 ```
 
-- **Host (Rust):** `ReactPlugin` plus `js_bevy::JsPlugin`. On native targets the JS engine runs on a dedicated OS thread; on `wasm32` it uses a WASM-compatible async path.
-- **Client (TS):** `packages/bevy-react` implements a `react-reconciler` host config. Mutations call globals such as `__react_create_node`, `__react_append_child`, etc., registered by the Rust host (`native_functions.rs`).
+## Mount and unmount
 
-Apps default-export `createBevyApp(<App />)`. The host loads the ESM module and calls `mod.default.render(rootId)`.
+1. [JsPlugin](../plugin/src/js_bevy/plugin.rs) starts the engine and registers extensions. On native platforms Boa runs on a worker thread. On WASM the host pumps pending jobs during updates.
+2. [ReactPlugin](../plugin/src/react/plugin.rs) installs the bridge, render and input systems. A root has a `ReactRoot` identity, a Bevy `Node` and a `ReactContext` for node mappings.
+3. A dirty root loads its module and calls `default.render(rootId)`. [createBevyApp](../packages/bevy-react/src/index.ts) provides the default export. Each [root](../packages/bevy-react/src/roots.ts) has its own fiber container and instance map.
+4. When the game removes the root, [teardown](../plugin/src/react/systems/teardown.rs) releases entity mappings, clears focus and asks React to unmount so effects can clean up.
 
-## RPC protocol
+Use a distinct module name for each independent bundle. Root IDs distinguish mounted trees. Module names identify cached JavaScript. State channels and command names are shared across bundles in one runtime.
 
-Messages flow JS → Rust via `ReactClientProto` (`plugin/src/react/client.rs`):
+## Apply a commit
 
-| Message | Purpose |
-|---|---|
-| `CreateNode` / `CreateText` | Allocate a node id and spawn an entity |
-| `AppendChild` / `InsertBefore` / `RemoveChild` | Tree structure |
-| `UpdateNode` / `UpdateText` | Props / text content |
-| `DestroyNode` / `ClearContainer` | Teardown |
+The [reconciler](../packages/bevy-react/src/reconciler.ts) creates, updates, inserts and removes host instances. A create operation includes the element type and serialized props. When `binary_ops` is enabled, the renderer can group operations into a [BRRP frame](PROTO.md). Both paths feed [ReactClient](../plugin/src/react/client.rs).
 
-Bevy systems in `plugin/src/react/systems/render.rs` apply these to entities tagged with `ReactNode` / `ReactTextNode`, under a root created by `ReactBundle`.
+[process_react_messages](../plugin/src/react/systems/render.rs) takes the queued operations for a frame, resolves IDs through `ReactContext`, and issues Bevy commands. Newly arriving work waits for a later drain. Deferred commands complete before systems use the resulting tree. A root clear must preserve nodes created for an incoming tree that have yet to attach.
 
-## Style conversion
+[Styles](STYLE_PROPS.md) become a Bevy `Node` and related visual components. Bevy applies interaction states such as hover and focus without asking React for a new render. A [bundle registry](ECS_ESCAPE.md) can attach additional game components by name.
 
-React `style` objects are JSON-serialized with node props. Rust deserializes `StyleProps` (`style.rs`), builds a Bevy `Node` via `json_to_style`, and applies visual components (`BackgroundColor`, `BorderColor`, `BorderRadius`, `ZIndex`, text color/font) in the render system.
+## Send input and state
 
-Details and prop tables: [STYLE_PROPS.md](STYLE_PROPS.md).
+[Input systems](../plugin/src/react/systems/input.rs) collect pointer, keyboard and focus changes. `ReactEventQueue` batches structured events for JavaScript. [Event dispatch](../packages/bevy-react/src/events.ts) looks up the target root and node. Event handlers may update React state and start another commit.
 
-## Input flow (Bevy → React)
+The [data bridge](BRIDGE.md) carries named game snapshots and commands separately. Rust snapshots changed resources and registered queries. React hooks read the most recent value. Commands run with exclusive world access and resolve asynchronously in JavaScript. Keep expensive work outside command handlers.
 
-`plugin/src/react/systems/input.rs` observes Bevy `Interaction` (and hover) plus keyboard state for focused nodes, then invokes into the JS engine to fire handlers (`onClick`, hover, key down, etc.). Event delivery is still relatively coarse (see Epic 3 in the project plan — eval-based dispatch, missing press/release, limited focus).
+## Loading and failures
 
-## Script loading & HMR
+- `ViteDevSource::into_bundle` opts a root into Vite reloads. Reloading evicts cached application modules and keeps the Vite client connected.
+- [Release builds](BUILD.md) can embed JavaScript, use Bevy assets or load a file on native targets.
+- Native context recovery recreates JavaScript state. Keep durable game state in Bevy and restore the UI from snapshots.
+- `ReactMountStatus` tracks startup and failures on each root. [JsRuntimeError](TROUBLESHOOTING.md) exposes the latest reported error. [DevTools](DEVTOOLS.md) can inspect the tree and entity map during development.
 
-- **`ViteDevSource`:** Bootstraps Vite's client and the app entry from a dev server. Uses `websocket` / `fetch` Cargo features on native.
-- **`ReactScriptSource::from_path` / `from_string`:** Load a prebuilt or inline module without HMR.
-- Production asset-pipeline loading (via Bevy `AssetServer`) is planned (Epic 6), not finished.
-
-## WASM notes
-
-Conditional compilation swaps clocks, threading, and tokio features for `wasm32`. Job flushing is currently a no-op on WASM, so promises/timers and async event paths are limited — tracked under Epic 5.
-
-## Key source locations
-
-| Area | Path |
-|---|---|
-| Bevy plugin entry | `plugin/src/lib.rs` |
-| JS engine (native) | `plugin/src/js/engine.rs` |
-| JS engine (WASM) | `plugin/src/js/engine_wasm.rs` |
-| Native JS functions | `plugin/src/react/native_functions.rs` |
-| Data bridge | `plugin/src/react/bridge.rs`, `packages/bevy-react/src/bridge.ts` |
-| RPC client | `plugin/src/react/client.rs` |
-| Style conversion | `plugin/src/react/style.rs` |
-| Render system | `plugin/src/react/systems/render.rs` |
-| Input system | `plugin/src/react/systems/input.rs` |
-| Vite / HMR bootstrap | `plugin/src/react/vite.rs` |
-| TS reconciler | `packages/bevy-react/src/reconciler.ts` |
-| TS components | `packages/bevy-react/src/components/` |
-| Demo | `examples/demo/` |
-
-## Current limitations (high level)
-
-Foundation (render, styles, events, multi-root, examples) is in place; remaining gaps are roadmap-driven — details in [PROJECT_PLAN.md](PROJECT_PLAN.md):
-
-- Game-state bridge is minimal/`ReactBridge` channels, not typed stores + codegen ([BRIDGE.md](BRIDGE.md)).
-- Interaction styling and transitions are still JS-side (`useInteraction`), not host-applied from Bevy `Interaction`.
-- Widgets are compositional TS; host `bevy_ui_widgets` mapping is incomplete.
-- No public ECS escape hatch (`ref` → `Entity`, named bundle attach).
-- Runtime errors log via `JsRuntimeError`; no in-game overlay / style diagnostics yet.
-- Packages are unpublished; treat as path-dependency only.
+Read [Boa compatibility](BOA_COMPAT.md) before bringing in packages that rely on the browser or Node.js.

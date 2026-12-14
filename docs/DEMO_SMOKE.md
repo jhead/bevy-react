@@ -1,100 +1,24 @@
-# Demo smoke checklist
+# Verify an example build
 
-Manual verification for the native demo (and related examples). Use this after
-event/input/render changes. Automated build/RPC smoke lives in
-[`scripts/demo-smoke.sh`](../scripts/demo-smoke.sh).
+## Headless checks
 
-## Prerequisites
+Run `./scripts/demo-smoke.sh` from the repository root to exercise the built React bundles through Boa and Bevy. These tests can inject input events directly. They cannot verify pointer picking, glyphs or rendered pixels. See [testing](TESTING.md) for individual commands.
 
-- Rust toolchain that can build Bevy 0.17
-- `pnpm` (via corepack or system install)
-- A display (native window). Headless CI cannot exercise click/hover/focus.
+## Interactive checks
 
-Vite is **not** required forever: debug builds expect a Vite server; release
-builds load `ui/dist/app.js` after `pnpm build` in the example UI folder.
+On each supported platform, follow the [example commands](EXAMPLES.md) in development and release mode. Use a display and a working graphics driver. For the release pass, stop Vite and launch the packaged game from outside the source tree.
 
-## Automated smoke (no window interaction)
+- [ ] **Demo** — the panel appears on the right. Increment, decrement and reset update the visible number. Rapid clicks produce one change per click.
+- [ ] **Development reload** — edit a label in `examples/demo/ui/src/App.tsx`. The new label appears without restarting Bevy. Buttons still respond after repeated edits.
+- [ ] **Menu** — hover, press and release inside and outside a button. The original colors return. Visit each panel and go back repeatedly.
+- [ ] **Forms** — type quickly, select and replace text, try arrows, Home, End and the in-process clipboard. Move focus with Tab and by clicking. Check validation and scrolling, then exercise the checkbox, slider and select.
+- [ ] **HUD** — compare the health and score labels with game state. **+10 Score** adds ten once. **Heal** raises health when it is below maximum.
+- [ ] **Gallery** — visit each section and resize the window. Verify the UI remains readable at your target resolutions and display scales.
+- [ ] **Failure handling** — use a test build with an intentional script error. Check the [debug overlay](TROUBLESHOOTING.md) or your game's fallback, then restore the valid bundle.
+- [ ] **Exit** — close the window during an update and check that the process exits.
 
-From the repo root:
+## Before shipping
 
-```bash
-./scripts/demo-smoke.sh
-```
+Measure input latency, frame time, memory and outstanding work on target hardware. Include repeated mount and unmount cycles, a burst of state changes and a period of inactivity. Compare against the game's budgets. Inspect the entity map for retained UI after each cycle.
 
-This:
-
-1. Builds `packages/bevy-react`
-2. Runs plugin unit + `message_handling` tests (RPC → ECS)
-3. Production-builds `examples/demo/ui`
-4. `cargo check`s the demo crate
-5. Optionally launches the **release** demo for a few seconds and exits
-   (proves Vite is not needed once `dist/app.js` exists)
-
-## Manual demo (native, interactive)
-
-### A. Dev path (Vite + HMR)
-
-Terminal 1:
-
-```bash
-cd examples/demo/ui
-pnpm install --ignore-scripts
-pnpm dev
-```
-
-Terminal 2:
-
-```bash
-cargo run --manifest-path examples/demo/Cargo.toml
-```
-
-Confirm the React panel mounts on the right half of the window.
-
-### B. Release path (no Vite)
-
-```bash
-cd packages/bevy-react && pnpm build
-cd ../../examples/demo/ui && pnpm install --ignore-scripts && pnpm build
-cargo run --manifest-path examples/demo/Cargo.toml --release
-```
-
-### Checklist (Epic A)
-
-Mark each while exercising the demo UI:
-
-| # | Check | Pass? |
-|---|---|---|
-| 1 | UI mounts without a blank panel / `JsRuntimeError` spam | |
-| 2 | Click a button → handler runs (counter / log / visual change) | |
-| 3 | Hover → hover styles or `onHover` / `useInteraction` feedback | |
-| 4 | Tab / click focuses a focusable control; Escape or click-outside blurs | |
-| 5 | Focused `TextInput` (forms example) accepts typing, arrows, Home/End | |
-| 6 | Wheel over a scrollable region moves content (`overflow: scroll`) | |
-| 7 | Edit a TSX file under Vite → HMR reloads without restarting Bevy | |
-| 8 | Quit the app cleanly (no hang on `AppExit`) | |
-
-Forms-specific: open `examples/forms` and verify TextInput caret, selection,
-clipboard (Ctrl/Cmd+C/X/V/A), Checkbox, Slider, Select.
-
-Menu-specific: open `examples/menu` and walk Play / Options / Credits panels.
-
-HUD-specific: open `examples/hud`, confirm HP/score update from ECS, and that
-**+10 Score** / **Heal** call Rust via `callNative`.
-
-## WASM (optional)
-
-WASM interactive smoke is optional and environment-dependent. Minimum bar:
-
-```bash
-cargo check --manifest-path plugin/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features fetch
-```
-
-Full browser launch is out of scope for this checklist unless a hosted demo page exists.
-
-## Related automation
-
-| What | Where |
-|---|---|
-| RPC → ECS (destroy, clear style, double-destroy) | `plugin/tests/message_handling.rs`, `plugin/src/react/message_tests.rs` |
-| Reconciler host config | `packages/bevy-react` vitest |
-| Full Boa+React e2e (counter + click) | Still open — see Epic 7 in [PROJECT_PLAN.md](PROJECT_PLAN.md) |
+For browser targets, test the actual packaged app in the supported browsers. Check timers, promises, fetch, focus and shutdown. A successful WASM build establishes compilation only.

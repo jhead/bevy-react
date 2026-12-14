@@ -1,26 +1,33 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+The Rust crate and TypeScript package are in development. Their manifest versions do not indicate a registry release.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
-Packages are **not published** to crates.io or npm yet. Version numbers in
-`plugin/Cargo.toml` and `packages/bevy-react/package.json` track local development.
-
-## [Unreleased]
+## Unreleased
 
 ### Added
 
-- Bevy plugin (`bevy_react`) embedding Boa and mounting React trees into Bevy UI entities.
-- TypeScript package (`bevy-react`) with a custom `react-reconciler` host and intrinsic components (`Node`, `Button`, `Text`, `Image`, `TextInput`).
-- RPC bridge for create/append/insert-before/remove/update/destroy/clear operations.
-- CSS-like style conversion into Bevy `Node` / colors / border radius / z-index.
-- Pointer interaction forwarding (`onClick`, hover enter/leave) and basic keyboard input for focused nodes.
-- Vite-based HMR loading via `ViteDevSource` (native, gated by `websocket` / `fetch` features).
-- Experimental WASM build path for the JS engine (async job flushing is still limited).
-- Demo example under `examples/demo/`.
+- React renderer for native Bevy UI with hooks, input, interactive styles, forms and named gameplay components.
+- Data bridge for resource and query subscriptions, asynchronous commands and generated TypeScript bindings.
+- Optional binary render protocol, local inspectors and an in-game error overlay.
+- Vite hot reload and release bundles loaded from embedded source, Bevy assets or a native file.
+- Counter, menu, forms, HUD and gallery examples, with [build instructions](docs/EXAMPLES.md).
+- Workspace dependency locks, crate documentation and integration checks using built React bundles.
 
-### Known limitations
+- Per-root startup status and retry support, typed themes and primary window subscriptions.
+- Native grid tracks, inherited typography and opacity, transforms and nine-slice backgrounds.
 
-See [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md). Highlights: entity cleanup on unmount, style prop contract drift (e.g. TS `borderWidth` vs Rust `border`), eval-based event dispatch, incomplete WASM async, and no public Rust↔React game-state bridge yet.
+### Changed
+
+- Style animation tracks are now internal. Use style props and transitions in place of the former low-level `ColorAnim` and `FloatAnim` types.
+- The built-in error overlay appears by default in debug builds. Enable `error-overlay` to show it in release builds.
+- The renderer uses React 19.1+ within React 19 as a peer dependency. See [version support](docs/BEVY_VERSION.md).
+- The examples embed the production JavaScript bundle at compile time. [Build the UI](docs/BUILD.md) before running a release example.
+
+### Fixed
+
+- Restore the latest state for late-mounted UIs and route input to the right root when several bundles are active.
+- Release nested entity mappings during clears and teardown. Remount existing roots after a native context restart.
+- Apply text layout, pointer settings and interaction overrides consistently. Preserve required text components during updates.
+- Advance asynchronous jobs without blocking on HTTP requests and keep timers with equal deadlines.
+
+See [release readiness](docs/PROJECT_PLAN.md) for remaining platform and integration checks.

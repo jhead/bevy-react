@@ -1,127 +1,109 @@
-# Building a production JS bundle
+# Package the UI with your game
 
-`bevy-react` runs your UI inside Boa's ESM loader — **not** a browser. Production builds should emit a **single ESM file** with React and your app inlined (no DOM/`document` assumptions).
+The host runs a single JavaScript ES module inside Boa. Bundle React, the renderer and your UI together. Fonts and images referenced by Bevy asset paths still belong in your game's assets.
 
-## Vite template
+## Run the release demo
+
+From the repository root, build the renderer and the demo UI before compiling the game.
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter bevy-react build
+pnpm --dir examples/demo/ui build
+cargo run --release -p demo
+```
+
+The example embeds `examples/demo/ui/dist/app.js` at compile time. After changing UI code, rebuild that file and rerun Cargo. You can stop Vite before launching the release binary.
+
+## Configure your own UI
+
+Use the [demo configuration](../examples/demo/ui/vite.config.ts) as a starting point. Keep `src/main.tsx` as the entry and default-export `createBevyApp(<App />)`. The following configuration also inlines dynamic imports for projects that would otherwise produce split chunks.
 
 ```ts
-// vite.config.ts
-import { defineConfig } from "vite";
+// ui/vite.config.ts
 import react from "@vitejs/plugin-react";
-import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { defineConfig } from "vite";
 
 export default defineConfig(({ mode }) => ({
   plugins: [react()],
-  resolve: {
-    // One React copy — required for hooks / reconciler
-    dedupe: ["react"],
-    alias: {
-      "bevy-react": path.resolve(__dirname, "../../packages/bevy-react/src"),
-    },
-  },
+  optimizeDeps: { entries: ["src/main.tsx"] },
+  resolve: { dedupe: ["react"] },
   define: {
-    "process.env.NODE_ENV": JSON.stringify(
-      mode === "production" ? "production" : "development",
-    ),
+    "process.env.NODE_ENV": JSON.stringify(mode === "production" ? "production" : "development"),
   },
   build: {
-    // Single ESM artifact for Bevy AssetServer / include_str!
     lib: {
-      entry: path.resolve(__dirname, "src/main.tsx"),
+      entry: fileURLToPath(new URL("./src/main.tsx", import.meta.url)),
       formats: ["es"],
       fileName: () => "app.js",
     },
-    rollupOptions: {
-      // Bundle react + bevy-react into the output (Boa has no node_modules)
-      external: [],
-    },
+    rollupOptions: { output: { inlineDynamicImports: true } },
     target: "esnext",
-    minify: mode === "production",
     sourcemap: true,
-    outDir: "dist",
-    emptyOutDir: true,
   },
 }));
 ```
 
-Entry must default-export a `createBevyApp(...)` result:
+Run `pnpm --dir ui build` from the game directory. Expect one executable module at `ui/dist/app.js` and an optional source map. Avoid imports that require a DOM, external npm modules or CSS files at runtime.
 
-```tsx
-import { createBevyApp, Node, Text } from "bevy-react";
-import { App } from "./App";
+## Choose a loading method
 
-export default createBevyApp(<App />);
-```
+These snippets assume `JsPlugin`, `ReactPlugin` and a camera as in [Getting started](GETTING_STARTED.md).
 
-Build:
+### Embed the bundle
 
-```bash
-pnpm build
-# → dist/app.js
-```
-
-Copy or point Bevy at that file:
-
-- **AssetServer:** put `app.js` under your Bevy `assets/` folder (e.g. `assets/ui/app.js`)
-- **Embed:** `include_str!("../assets/ui/app.js")` via `EmbeddedBundleSource`
-
-## Rust loading APIs
-
-### Dev (Vite HMR)
+This example assumes `src/main.rs` and `ui/dist/app.js` under the game directory. The conditional compilation keeps debug builds independent of the generated file.
 
 ```rust
-commands.spawn(
-    ViteDevSource::default()
-        .with_entry_point("src/main.tsx")
-        .into_bundle(Node::default()),
-);
+use bevy::prelude::*;
+use bevy_react::{EmbeddedBundleSource, ReactBundle, ViteDevSource};
+
+fn mount_ui(mut commands: Commands) {
+    let root = Node {
+        width: Val::Percent(100.0),
+        height: Val::Percent(100.0),
+        ..default()
+    };
+
+    #[cfg(debug_assertions)]
+    commands.spawn(ViteDevSource::default().with_entry_point("src/main.tsx").into_bundle(root));
+
+    #[cfg(not(debug_assertions))]
+    {
+        let app = EmbeddedBundleSource::new("game-ui", include_str!("../ui/dist/app.js"));
+        commands.spawn(ReactBundle::new(root, app.into()));
+    }
+}
 ```
 
-`into_bundle` adds `ReactHmrRoot` so Vite WebSocket `update` / `full-reload` messages re-set `ReactDirtyFlag` and re-execute the module.
+`ReactScriptSource::auto` and `auto_with` also choose a source based on `debug_assertions`. The latter defers constructing the selected value. Rust expands `include_str!` at compile time even inside a closure, so use `#[cfg]` when the release file may be missing during development.
 
-### Release — embedded
+### Load a Bevy asset
 
-```rust
-use bevy_react::{EmbeddedBundleSource, ReactBundle, ReactScriptSource};
-
-let source = ReactScriptSource::auto(
-    ViteDevSource::default().with_entry_point("src/main.tsx"),
-    EmbeddedBundleSource::new("my-app", include_str!("../assets/ui/app.js")),
-);
-
-commands.spawn(ReactBundle::new(Node::default(), source));
-```
-
-### Release — AssetServer (WASM / packed assets)
+Copy `app.js` to `assets/ui/app.js` and ship the assets with the game. Give each independently loaded module a distinct name.
 
 ```rust
+use bevy::prelude::*;
 use bevy_react::ReactAssetBundle;
 
-fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
+fn mount_ui(mut commands: Commands, assets: Res<AssetServer>) {
     commands.spawn(ReactAssetBundle::new(
         Node::default(),
-        &asset_server,
-        "ui/app.js",      // under assets/
-        "my-app",
+        &assets,
+        "ui/app.js",
+        "game-ui",
     ));
 }
 ```
 
-### Fallible disk path (lazy)
+### Read from disk on native targets
 
-```rust
-ReactScriptSource::auto_with(
-    || ViteDevSource::default().with_entry_point("src/main.tsx").into(),
-    || ReactScriptSource::from_path("assets/ui/app.js").expect("run pnpm build first"),
-)
-```
+`ReactScriptSource::from_path(path)` returns an I/O result. Resolve the path relative to a known installation directory and handle a missing file before spawning the root. A compile-time source directory such as `CARGO_MANIFEST_DIR` may be absent on the player's machine.
 
-`auto` / `auto_with` select Vite when `debug_assertions` are on, otherwise the production source. `NODE_ENV` is set to `production` in release shims (Vite bootstrap forces `development` under HMR).
+## Before distribution
 
-## Checklist
-
-- [ ] Default export is `createBevyApp(...)`
-- [ ] No `react-dom`, no CSS/`index.html` entry for the Bevy host bundle
-- [ ] React is bundled (not externalized)
-- [ ] Output is one `.js` / `.mjs` ESM file
-- [ ] Host loads via `EmbeddedBundleSource`, `ReactAssetBundle`, or `ReactScriptSource::from_path`
+- Test the packaged executable from a different directory with Vite stopped. Exercise menus, input and a state update from Rust.
+- Keep `devtools`, `egui` and `error-overlay` disabled for players. A self-contained bundle can use `default-features = false` on `bevy_react` if it needs neither network feature.
+- Decide what players see if loading fails. Read `js_bevy::JsRuntimeError` from Rust, where you can still offer a fallback if React fails.
+- Use [the manual checklist](DEMO_SMOKE.md) and profile a release build on your target hardware.

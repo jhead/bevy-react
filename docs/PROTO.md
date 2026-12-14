@@ -2,7 +2,7 @@
 
 Bevy-React Render Protocol — a compact little-endian batch format for the hot React → Bevy mutation path (`CreateNode`, `UpdateNode`, `AppendChild`, …).
 
-BRRP sits **beside** the in-process enum RPC (`ReactClientProto` over `mpsc`): same semantics, denser framing. When the host registers `__react_commit_ops` (`binary_ops` feature), the TS reconciler **auto-detects** it and uses BRRP by default.
+Both the binary and individual operation paths enqueue `ReactClientProto` messages for Bevy. When the host registers `__react_commit_ops` (`binary_ops` feature), the TS reconciler **auto-detects** it and uses BRRP by default.
 
 ## Status
 
@@ -28,7 +28,7 @@ cargo build --manifest-path plugin/Cargo.toml --features binary_ops
 
 ```
 Priority:
-  1. createBevyApp({ binaryOps }) / createBevyReconciler({ binaryOps })
+  1. createBevyApp(<App />, { binaryOps })
   2. globalThis.__BEVY_REACT_BINARY_OPS when set
      (true | 1 | "1" → on; any other value → off)
   3. typeof __react_commit_ops === "function" → on
@@ -51,11 +51,11 @@ createBevyApp(<App />, { binaryOps: true });
 globalThis.__BEVY_REACT_BINARY_OPS = 1;
 ```
 
-When binary is active, mutation RPCs are queued during the React commit and flushed once via `__react_commit_ops(Uint8Array)` from `resetAfterCommit`. Node ids are allocated on the JS side; the host advances its id counter so a later enum-path alloc cannot collide.
+When binary is active, mutation RPCs are queued during the React commit and flushed once via `__react_commit_ops(Uint8Array)` from `resetAfterCommit`. The renderer reserves node IDs from the host in blocks. This shares an ID space with other bundles and the individual operation path.
 
-## Why custom binary (not protobuf)
+## Why binary batches
 
-Ops are tiny, fixed-shape, and frame-scoped. A hand-rolled LE codec avoids prost/protobuf deps, keeps zero-copy-friendly layouts later, and matches Fabric-style “mutation instructions in a buffer” more closely than a general IDL.
+A batch carries the root ID once and groups all operations into one JavaScript-to-host call. Both transports still serialize props to JSON. Profile representative screens before choosing a transport for performance.
 
 ## Frame layout (v1)
 
@@ -89,13 +89,13 @@ StringRef = u32 index   // 0 ⇒ inline String follows; else table[index]
 
 | Code | Name | Payload |
 |---|---|---|
-| `0x01` | CreateNode | `node_id:u64`, `node_type:String|StringRef`, `props_json:String|StringRef` |
-| `0x02` | CreateText | `node_id:u64`, `content:String|StringRef` |
+| `0x01` | CreateNode | `node_id:u64`, `node_type:String or StringRef`, `props_json:String or StringRef` |
+| `0x02` | CreateText | `node_id:u64`, `content:String or StringRef` |
 | `0x03` | AppendChild | `parent_id:u64`, `child_id:u64` |
 | `0x04` | InsertBefore | `parent_id:u64`, `child_id:u64`, `before_id:u64` |
 | `0x05` | RemoveChild | `parent_id:u64`, `child_id:u64` |
-| `0x06` | UpdateNode | `node_id:u64`, `props_json:String|StringRef` |
-| `0x07` | UpdateText | `node_id:u64`, `content:String|StringRef` |
+| `0x06` | UpdateNode | `node_id:u64`, `props_json:String or StringRef` |
+| `0x07` | UpdateText | `node_id:u64`, `content:String or StringRef` |
 | `0x08` | DestroyNode | `node_id:u64` |
 | `0x09` | ClearContainer | _(none)_ |
 | `0x0A` | Commit | _(none)_ → `ReactClientProto::Complete` |
@@ -110,14 +110,14 @@ One BRRP frame = one React commit batch for a single root:
 2. Host decodes and enqueues `ReactClientProto` messages in order.
 3. Trailing `Commit` (`0x0A`) maps to `Complete` (same marker the enum path already uses).
 
-The Bevy render system still drains the channel per frame; BRRP does not yet introduce a separate apply barrier beyond `Complete`.
+A decoded binary commit enters the mutation queue under one lock. Bevy takes a snapshot of the queue for each update and processes the snapshot in order.
 
 ## String interning (`FLAG_STRING_TABLE`)
 
 When `flags & FLAG_STRING_TABLE` is set, the frame includes a string table after `flags`, and every string field is a `StringRef` (`u32` index). Index `0` is reserved as an inline escape (`0` + following `String`).
 
 ```rust
-encode_batch_with(root, &ops, EncodeOptions { string_table: true })?;
+encode_batch_with(&root, &ops, EncodeOptions { string_table: true }).unwrap();
 ```
 
 ```ts
@@ -141,14 +141,15 @@ use bevy_react::react::proto::{decode_batch, encode_batch, encode_batch_with, Bi
 let bytes = encode_batch("root", &[
     BinaryOp::CreateNode {
         node_id: 1,
-        node_type: "view".into(),
+        node_type: "bevy-node".into(),
         props_json: "{}".into(),
     },
     BinaryOp::Commit,
-])?;
-let (root, ops) = decode_batch(&bytes)?;
+]).unwrap();
+let (root, ops) = decode_batch(&bytes).unwrap();
 
-let interned = encode_batch_with("root", &ops, EncodeOptions { string_table: true })?;
+let interned = encode_batch_with(&root, &ops, EncodeOptions { string_table: true }).unwrap();
+assert_eq!(decode_batch(&interned).unwrap(), (root, ops));
 ```
 
 `encode_protos` / `decode_protos` convert to/from `ReactClientProto`.

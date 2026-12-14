@@ -1,3 +1,4 @@
+import { createContext } from "react";
 import Reconciler from "react-reconciler";
 import {
   ContinuousEventPriority,
@@ -22,7 +23,10 @@ import {
 type Type = string;
 type Props = Record<string, unknown>;
 type Container = { rootId: number };
-type Instance = BevyInstance;
+type Instance = BevyInstance & {
+  initialChildren?: PublicInstance[];
+  textChildren?: Set<TextInstance>;
+};
 type TextInstance = BevyTextInstance;
 export type PublicInstance = Instance | TextInstance;
 type HostContext = Record<string, never>;
@@ -51,49 +55,32 @@ const DISCRETE_EVENTS = new Set([
   "change",
 ]);
 
-type EventReconcilerApi = {
-  discreteUpdates: (fn: () => void) => void;
-  flushSyncWork: () => void;
-};
+const eventReconcilers = new Map<string, BevyReconciler>();
 
-/** Last-created reconciler; used to run discreteUpdates/flushSyncWork from dispatch. */
-let eventReconcilerApi: EventReconcilerApi | null = null;
-
-/**
- * Bind the reconciler instance that should flush discrete host→JS events.
- * Called from `ensureRoot` whenever a fiber root is created.
- */
-export function bindEventReconciler(reconciler: {
-  discreteUpdates?: (fn: (...args: unknown[]) => unknown, ...args: unknown[]) => unknown;
-  flushSyncWork?: () => void;
-}): void {
-  eventReconcilerApi = {
-    discreteUpdates: (fn) => {
-      if (typeof reconciler.discreteUpdates === "function") {
-        reconciler.discreteUpdates(fn);
-      } else {
-        fn();
-      }
-    },
-    flushSyncWork: () => {
-      reconciler.flushSyncWork?.();
-    },
-  };
+export function bindEventReconciler(rootId: string, reconciler: BevyReconciler): void {
+  eventReconcilers.set(rootId, reconciler);
 }
 
-/**
- * Shared JS-side node id allocator for the binary commit path.
- * Advanced past host-allocated ids when mixing is not expected; Rust also
- * bumps its counter on `__react_commit_ops`.
- */
+export function unbindEventReconciler(rootId: string): void {
+  eventReconcilers.delete(rootId);
+}
+
+// Allocate in blocks from the same host counter as enum RPCs. Independent
+// bundles, hot reloads and worker restarts cannot reuse another root's IDs.
 let binaryNextNodeId = 1;
+let binaryEndNodeId = 1;
+const ID_BLOCK = 256;
 
 /** @internal test helper */
 export function resetBinaryNodeIdCounter(next = 1): void {
-  binaryNextNodeId = next;
+  binaryNextNodeId = binaryEndNodeId = next;
 }
 
 function allocBinaryNodeId(): number {
+  if (binaryNextNodeId >= binaryEndNodeId && typeof __react_reserve_node_ids === "function") {
+    binaryNextNodeId = __react_reserve_node_ids(ID_BLOCK);
+    binaryEndNodeId = binaryNextNodeId + ID_BLOCK;
+  }
   return binaryNextNodeId++;
 }
 
@@ -154,11 +141,6 @@ function isTextInstance(
   return !("type" in child);
 }
 
-function flushBevyTextContent(hostConfig: BevyHostConfig, host: Instance): void {
-  const content = (host.textSlots ?? []).map((slot) => slot.text).join("");
-  hostConfig.updateNode(host.nodeId, JSON.stringify({ content }));
-}
-
 /**
  * Build a props diff for host updates. Returns null when nothing serializable changed.
  * Skips structural `children` (host children) but tracks text content for bevy-text.
@@ -169,7 +151,7 @@ function diffProps(oldProps: Props, newProps: Props): UpdatePayload | null {
   let changed = false;
 
   for (const key of Object.keys(newProps)) {
-    if (key === "children") continue;
+    if (key === "children" || key === "ref") continue;
     const next = newProps[key];
     const prev = oldProps[key];
     if (typeof next === "function") {
@@ -187,7 +169,7 @@ function diffProps(oldProps: Props, newProps: Props): UpdatePayload | null {
   }
 
   for (const key of Object.keys(oldProps)) {
-    if (key === "children") continue;
+    if (key === "children" || key === "ref") continue;
     if (!(key in newProps)) {
       // Prop removed — include as undefined so serialize/Rust can clear it
       diff[key] = undefined;
@@ -217,6 +199,8 @@ function serializeProps(props: Props, type?: string): string {
   const serializable: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(props)) {
+    // React 19 passes refs through props. An object ref can point back to this instance.
+    if (key === "ref") continue;
     // For text hosts, flatten text-only children into `content`.
     // Do not set content when children include elements — HostText folding handles that.
     if (key === "children") {
@@ -248,13 +232,6 @@ function serializeProps(props: Props, type?: string): string {
   }
 
   return JSON.stringify(serializable);
-}
-
-/**
- * Log helper for debugging
- */
-function log(...args: unknown[]): void {
-    console.log("[bevy-react]", ...args);
 }
 
 /**
@@ -383,11 +360,8 @@ export function dispatchEvent(
 ) {
   const target = lookupInstance(rootId, nodeId);
   if (!target) {
-    log("Dispatch event: instance not found", rootId, nodeId);
     return;
   }
-
-  log("Dispatch event", event, "rootId:", rootId, "nodeId:", nodeId, data);
 
   if (!("props" in target) || !target.props) {
     return;
@@ -438,8 +412,9 @@ export function dispatchEvent(
   }
 
   try {
+    const eventReconcilerApi = eventReconcilers.get(rootId);
     if (discrete && eventReconcilerApi) {
-      eventReconcilerApi.discreteUpdates(run);
+      eventReconcilerApi.discreteUpdates(run, undefined, undefined, undefined, undefined);
       eventReconcilerApi.flushSyncWork();
     } else {
       run();
@@ -449,10 +424,6 @@ export function dispatchEvent(
   }
 }
 
-/**
- * Host config for react-reconciler.
- * Using 'any' to avoid complex type gymnastics with react-reconciler's evolving API.
- */
 /**
  * Optional instance lookup injected by roots.ts to avoid a circular import.
  * Falls back to scanning nothing when unset (tests that construct a reconciler
@@ -475,10 +446,10 @@ function lookupInstance(
   return instanceLookup?.(rootId, nodeId);
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 class BevyHostConfig {
   readonly useBinary: boolean;
   private pendingOps: BinaryOp[] = [];
+  private hidden = new WeakSet<PublicInstance>();
 
   constructor(readonly props: ReconcilerProps) {
     this.useBinary = isBinaryOpsEnabled(props.binaryOps);
@@ -604,31 +575,17 @@ class BevyHostConfig {
   };
   getCurrentEventPriority = () => currentEventPriority;
 
-  getInstanceFromNode = (nodeId: number) =>
-    this.instanceMap.get(nodeId) || null;
+  // React expects a Fiber here, not a Bevy host instance.
+  getInstanceFromNode = () => null;
+  resolveEventType = () => null;
+  resolveEventTimeStamp = () => -1;
   beforeActiveInstanceBlur = () => {};
   afterActiveInstanceBlur = () => {};
   prepareScopeUpdate = () => {};
   getInstanceFromScope = () => null;
-  detachDeletedInstance = (instance: Instance | TextInstance) => {
-    if (isTextInstance(instance)) {
-      if (instance.textHost) {
-        // Folded into bevy-text — host owns the ECS entity.
-        return;
-      }
-      if (instance.nodeId < 0) {
-        return;
-      }
-      this.instanceMap.delete(instance.nodeId);
-      this.destroyNode(instance.nodeId);
-      return;
-    }
-    this.instanceMap.delete(instance.nodeId);
-    // Host text nodes skip detachDeletedInstance in react-reconciler;
-    // host components land here. Destroy is also called from removeChild
-    // so this is safe if the entity was already despawned.
-    this.destroyNode(instance.nodeId);
-  };
+  // Passive cleanup runs after the binary commit. All host mutations must
+  // already have been sent via removeChild / removeChildFromContainer.
+  detachDeletedInstance = () => {};
 
   // -------------------
   // Host Context
@@ -648,18 +605,34 @@ class BevyHostConfig {
     _rootContainer: Container,
     _hostContext: HostContext
   ): Instance => {
-    const propsJson = serializeProps(props, type);
-    const nodeId = this.createNode(type, propsJson);
+    // React can abandon a render (including a partially completed subtree).
+    // No host mutations or entries in the live map until placement commits.
+    return { nodeId: -1, type, props, children: [] };
+  }
 
-    const instance = {
-      nodeId,
-      type,
-      props,
-      children: [],
-    };
-    
-    this.instanceMap.set(nodeId, instance);
-    return instance;
+  private mountInstance(instance: Instance): void {
+    if (instance.nodeId >= 0) return;
+    const children = instance.initialChildren ?? [];
+    for (const child of children) {
+      if (!isTextInstance(child)) this.mountInstance(child);
+    }
+    instance.nodeId = this.createNode(instance.type, serializeProps(instance.props, instance.type));
+    this.instanceMap.set(instance.nodeId, instance);
+    delete instance.initialChildren;
+    for (const child of children) this.attachChild(instance, child);
+  }
+
+  // The native DestroyNode recursively removes a subtree. Mirror that in JS
+  // including bare HostText nodes, which React skips during passive cleanup.
+  private destroyTree(instance: Instance): void {
+    const stack = [instance];
+    while (stack.length) {
+      const current = stack.pop()!;
+      this.instanceMap.delete(current.nodeId);
+      for (const text of current.textChildren ?? []) this.instanceMap.delete(text.nodeId);
+      for (const child of current.children) stack.push(child);
+    }
+    this.destroyNode(instance.nodeId);
   }
 
   createTextInstance = (
@@ -690,6 +663,35 @@ class BevyHostConfig {
     return diffProps(oldProps, newProps);
   }
 
+  private sendProps(instance: Instance, props: Props): void {
+    if (this.hidden.has(instance)) {
+      props = { ...props, style: { ...(props.style as object), display: "none" } };
+    }
+    this.updateNode(instance.nodeId, serializeProps(props, instance.type));
+  }
+
+  // React retains the primary subtree while Suspense displays its fallback.
+  hideInstance = (instance: Instance): void => {
+    this.hidden.add(instance);
+    this.sendProps(instance, instance.props);
+  };
+
+  unhideInstance = (instance: Instance, props: Props): void => {
+    this.hidden.delete(instance);
+    this.sendProps(instance, props);
+  };
+
+  hideTextInstance = (instance: TextInstance): void => {
+    this.hidden.add(instance);
+    this.syncText(instance);
+  };
+
+  unhideTextInstance = (instance: TextInstance, text: string): void => {
+    this.hidden.delete(instance);
+    instance.text = text;
+    this.syncText(instance);
+  };
+
   commitUpdate = (
     instance: Instance,
     type: Type,
@@ -713,8 +715,7 @@ class BevyHostConfig {
       }
     }
 
-    const propsJson = serializeProps(toSend, type);
-    this.updateNode(instance.nodeId, propsJson);
+    this.sendProps(instance, toSend);
     instance.props = newProps;
   }
 
@@ -724,20 +725,30 @@ class BevyHostConfig {
     newText: string
   ): void => {
     textInstance.text = newText;
-    if (textInstance.textHost) {
-      flushBevyTextContent(this, textInstance.textHost);
-      return;
+    this.syncText(textInstance);
+  }
+
+  private syncText(instance: TextInstance): void {
+    if (instance.textHost) {
+      this.flushTextSlots(instance.textHost);
+    } else if (instance.nodeId >= 0) {
+      this.updateText(instance.nodeId, this.hidden.has(instance) ? "" : instance.text);
     }
-    if (textInstance.nodeId < 0) {
-      return;
-    }
-    this.updateText(textInstance.nodeId, newText);
+  }
+
+  // UpdateNode replaces all props. UpdateText leaves styling, event handlers
+  // and registered ECS components intact when only a folded glyph changes.
+  private flushTextSlots(host: Instance): void {
+    const content = (host.textSlots ?? [])
+      .map(slot => this.hidden.has(slot) ? "" : slot.text)
+      .join("");
+    this.updateText(host.nodeId, content);
   }
 
   resetTextContent = (instance: Instance): void => {
     if (instance.type === "bevy-text") {
       instance.textSlots = [];
-      this.updateNode(instance.nodeId, JSON.stringify({ content: "" }));
+      this.updateText(instance.nodeId, "");
     }
   }
 
@@ -746,7 +757,7 @@ class BevyHostConfig {
   // -------------------
 
   appendInitialChild = (parent: Instance, child: Instance | TextInstance): void => {
-    this.attachChild(parent, child);
+    (parent.initialChildren ??= []).push(child);
   }
 
   appendChild = (parent: Instance, child: Instance | TextInstance): void => {
@@ -760,9 +771,9 @@ class BevyHostConfig {
     if (isTextInstance(child) && parent.type === "bevy-text") {
       child.textHost = parent;
       child.nodeId = parent.nodeId;
-      parent.textSlots = parent.textSlots ?? [];
+      parent.textSlots = (parent.textSlots ?? []).filter(slot => slot !== child);
       parent.textSlots.push(child);
-      flushBevyTextContent(this, parent);
+      this.flushTextSlots(parent);
       return;
     }
 
@@ -771,10 +782,16 @@ class BevyHostConfig {
         child.nodeId = this.createText(child.text);
         this.instanceMap.set(child.nodeId, child);
       }
+      (parent.textChildren ??= new Set()).add(child);
       this.appendChildRpc(parent.nodeId, child.nodeId);
       return;
     }
 
+    this.mountInstance(child);
+    if (child.parentId === parent.nodeId) {
+      const previous = parent.children.indexOf(child);
+      if (previous >= 0) parent.children.splice(previous, 1);
+    }
     this.appendChildRpc(parent.nodeId, child.nodeId);
     child.parentId = parent.nodeId;
     parent.children.push(child);
@@ -793,7 +810,7 @@ class BevyHostConfig {
         const host = child.textHost;
         host.textSlots = (host.textSlots ?? []).filter((s) => s !== child);
         child.textHost = undefined;
-        flushBevyTextContent(this, host);
+        this.flushTextSlots(host);
         return;
       }
       if (child.nodeId >= 0) {
@@ -805,8 +822,7 @@ class BevyHostConfig {
     }
 
     this.removeChildRpc(container.rootId, child.nodeId);
-    this.destroyNode(child.nodeId);
-    this.instanceMap.delete(child.nodeId);
+    this.destroyTree(child);
   }
 
   private detachChild = (
@@ -816,12 +832,13 @@ class BevyHostConfig {
     if (isTextInstance(child) && child.textHost === parent) {
       parent.textSlots = (parent.textSlots ?? []).filter((s) => s !== child);
       child.textHost = undefined;
-      flushBevyTextContent(this, parent);
+      this.flushTextSlots(parent);
       return;
     }
 
     if (isTextInstance(child)) {
       if (child.nodeId >= 0) {
+        parent.textChildren?.delete(child);
         this.removeChildRpc(parent.nodeId, child.nodeId);
         this.destroyNode(child.nodeId);
         this.instanceMap.delete(child.nodeId);
@@ -830,8 +847,7 @@ class BevyHostConfig {
     }
 
     this.removeChildRpc(parent.nodeId, child.nodeId);
-    this.destroyNode(child.nodeId);
-    this.instanceMap.delete(child.nodeId);
+    this.destroyTree(child);
     delete child.parentId;
     const idx = parent.children.findIndex((c) => c.nodeId === child.nodeId);
     if (idx !== -1) {
@@ -851,6 +867,7 @@ class BevyHostConfig {
       this.appendChildRpc(container.rootId, child.nodeId);
       return;
     }
+    this.mountInstance(child);
     this.appendChildRpc(container.rootId, child.nodeId);
     child.parentId = undefined;
   }
@@ -864,19 +881,19 @@ class BevyHostConfig {
       child.textHost = parent;
       child.nodeId = parent.nodeId;
       parent.textSlots = parent.textSlots ?? [];
-      const beforeIdx = isTextInstance(beforeChild)
-        ? parent.textSlots.indexOf(beforeChild)
-        : parent.textSlots.length;
       const existingIdx = parent.textSlots.indexOf(child);
       if (existingIdx !== -1) {
         parent.textSlots.splice(existingIdx, 1);
       }
+      const beforeIdx = isTextInstance(beforeChild)
+        ? parent.textSlots.indexOf(beforeChild)
+        : parent.textSlots.length;
       if (beforeIdx >= 0) {
         parent.textSlots.splice(beforeIdx, 0, child);
       } else {
         parent.textSlots.push(child);
       }
-      flushBevyTextContent(this, parent);
+      this.flushTextSlots(parent);
       return;
     }
 
@@ -888,6 +905,11 @@ class BevyHostConfig {
       return;
     }
 
+    if (isTextInstance(child)) {
+      (parent.textChildren ??= new Set()).add(child);
+    } else {
+      this.mountInstance(child);
+    }
     this.insertBeforeRpc(
       parent.nodeId,
       child.nodeId,
@@ -920,6 +942,7 @@ class BevyHostConfig {
       child.nodeId = this.createText(child.text);
       this.instanceMap.set(child.nodeId, child);
     }
+    if (!isTextInstance(child)) this.mountInstance(child);
     this.insertBeforeRpc(
       container.rootId,
       child.nodeId,
@@ -964,10 +987,7 @@ class BevyHostConfig {
     // Prefer host text content for bevy-text when children are text-only
     // (including `["label: ", n]`). Falls back to HostText folding if React
     // still creates text instances.
-    if (type === "bevy-text") {
-      return flattenTextChildren(props.children) !== undefined;
-    }
-    return flattenTextChildren(props.children) !== undefined;
+    return type === "bevy-text" && flattenTextChildren(props.children) !== undefined;
   };
 
   getPublicInstance(instance: Instance | TextInstance): PublicInstance {
@@ -986,6 +1006,7 @@ class BevyHostConfig {
   suspendInstance = () => {};
   waitForCommitToBeReady = () => null;
   NotPendingTransition = null;
+  HostTransitionContext = createContext(null) as unknown as Reconciler.ReactContext<null>;
   setCurrentUpdatePriority = (priority: number) => {
     currentUpdatePriority = priority;
   };
@@ -1013,10 +1034,24 @@ type ReconcilerProps = {
   binaryOps?: boolean;
 };
 
-/**
- * Create the reconciler instance
- */
-export const createBevyReconciler = (props: ReconcilerProps) => Reconciler(new BevyHostConfig(props) as any);
+// react-reconciler 0.32.0 uses ten createContainer arguments and exposes
+// synchronous updates. @types 0.32.3 additionally lists a transition
+// indicator and omits the sync methods, so narrow only these signatures.
+type Renderer = Reconciler.Reconciler<Container, Instance, TextInstance, never, never, PublicInstance>;
+type ContainerArgs = Parameters<Renderer["createContainer"]>;
+type ContainerArgs32 = ContainerArgs extends [...infer Head, unknown, infer Callbacks]
+  ? [...Head, Callbacks]
+  : never;
+export type BevyReconciler = Omit<Renderer, "createContainer"> & {
+  createContainer(...args: ContainerArgs32): ReturnType<Renderer["createContainer"]>;
+  updateContainerSync: Renderer["updateContainer"];
+  flushSyncWork(): void;
+};
 
-export type BevyReconciler = ReturnType<typeof createBevyReconciler>;
+export function createBevyReconciler(props: ReconcilerProps): BevyReconciler {
+  const host = new BevyHostConfig(props);
+  return Reconciler<Type, Props, Container, Instance, TextInstance, never, never, never,
+    PublicInstance, HostContext, never, number, number, null>(host) as unknown as BevyReconciler;
+}
+
 export type { ReconcilerProps as BevyReconcilerProps };

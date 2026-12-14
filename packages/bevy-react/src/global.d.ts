@@ -114,6 +114,7 @@ declare global {
    * Commit one BRRP binary batch (host built with `--features binary_ops`).
    * Decodes into the same ReactClientProto channel as the per-op natives.
    */
+  function __react_reserve_node_ids(count: number): number;
   function __react_commit_ops(bytes: Uint8Array | ArrayBuffer): void;
 
   /**
@@ -171,7 +172,7 @@ declare global {
    * @param name - Handler name
    * @param argsJson - JSON-encoded argument (any JSON value)
    */
-  function __react_call(name: string, argsJson: string): void;
+  function __react_call(name: string, argsJson: string, callId?: number): void;
 
   /**
    * Report a JS / React error to the Bevy host (`JsRuntimeError` + in-game overlay).

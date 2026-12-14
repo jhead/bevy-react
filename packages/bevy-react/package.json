@@ -2,6 +2,7 @@
   "name": "bevy-react",
   "version": "0.1.0",
   "description": "Custom React renderer for Bevy game engine",
+  "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
@@ -20,23 +21,24 @@
   "author": "Justin Head",
   "scripts": {
     "build": "tsc",
+    "prepack": "tsc",
     "dev": "tsc --watch",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {
-    "react": "^19.0.0",
+    "@types/react-reconciler": "^0.32.3",
     "react-reconciler": "^0.32.0"
   },
   "devDependencies": {
     "@types/react": "^19.1.8",
-    "@types/react-reconciler": "^0.28.9",
     "prettier": "^3.7.1",
+    "react": "^19.1.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.10"
   },
   "peerDependencies": {
-    "react": "^19.0.0"
+    "react": "^19.1.0"
   },
   "license": "MIT"
 }

@@ -25,31 +25,50 @@ export interface BevyStyle {
   top?: string | number;
   bottom?: string | number;
 
+  // Post-layout transform around the center of the node.
+  /** Uniform scale factor. */
+  scale?: number;
+  /** Clockwise angle in degrees or a string ending in deg, rad, or turn. */
+  rotate?: number | string;
+  /** Percentages are relative to this node's dimensions. */
+  translateX?: string | number;
+  translateY?: string | number;
+
   // Flexbox
-  flexDirection?: "row" | "column" | "rowReverse" | "columnReverse";
-  flexWrap?: "noWrap" | "wrap" | "wrapReverse";
+  flexDirection?: "row" | "column" | "rowReverse" | "columnReverse" | "row-reverse" | "column-reverse";
+  flexWrap?: "noWrap" | "nowrap" | "no-wrap" | "wrap" | "wrapReverse" | "wrap-reverse";
   flexGrow?: number;
   flexShrink?: number;
   flexBasis?: string | number;
-  alignItems?: "start" | "end" | "center" | "baseline" | "stretch";
-  alignSelf?: "auto" | "start" | "end" | "center" | "baseline" | "stretch";
+  alignItems?: "start" | "end" | "flex-start" | "flex-end" | "center" | "baseline" | "stretch";
+  alignSelf?: "auto" | "start" | "end" | "flex-start" | "flex-end" | "center" | "baseline" | "stretch";
   alignContent?:
     | "start"
+    | "flex-start"
+    | "flex-end"
     | "end"
     | "center"
     | "stretch"
     | "spaceBetween"
     | "spaceAround"
-    | "spaceEvenly";
+    | "spaceEvenly"
+    | "space-between"
+    | "space-around"
+    | "space-evenly";
   justifyContent?:
     | "start"
+    | "flex-start"
+    | "flex-end"
     | "end"
     | "center"
     | "spaceBetween"
     | "spaceAround"
-    | "spaceEvenly";
-  justifyItems?: "start" | "end" | "center" | "baseline" | "stretch";
-  justifySelf?: "auto" | "start" | "end" | "center" | "baseline" | "stretch";
+    | "spaceEvenly"
+    | "space-between"
+    | "space-around"
+    | "space-evenly";
+  justifyItems?: "start" | "end" | "flex-start" | "flex-end" | "center" | "baseline" | "stretch";
+  justifySelf?: "auto" | "start" | "end" | "flex-start" | "flex-end" | "center" | "baseline" | "stretch";
 
   // CSS Grid
   gridTemplateColumns?: string;
@@ -102,13 +121,13 @@ export interface BevyStyle {
 
   // Visual
   backgroundColor?: string;
-  /** CSS `linear-gradient(...)` → Bevy `BackgroundGradient` (helper; render wiring may lag). */
+  /** CSS `linear-gradient(...)` or a native panel asset path such as "ui/button.png". */
   backgroundImage?: string;
   backgroundGradient?: string;
   boxShadow?: string;
   /** CSS text-shadow → Bevy `TextShadow` (e.g. `"2px 3px 0 black"`). */
   textShadow?: string;
-  /** 0–1 or percentage string. Bevy has no UiOpacity; multiply into colors in render. */
+  /** 0–1 or percentage string. Multiplies alpha on this node and its React descendants. */
   opacity?: string | number;
   zIndex?: number;
 
@@ -128,6 +147,8 @@ export interface BevyStyle {
   textAlign?: "left" | "right" | "center" | "justify" | "start" | "end";
   /** Unitless multiplier or `"24px"`. */
   lineHeight?: string | number;
+  /** Wrapping within the available width. */
+  lineBreak?: "word" | "character" | "word-or-character" | "nowrap";
 
   /**
    * Pointer hit testing for full-screen / transparent HUD roots.
@@ -137,6 +158,9 @@ export interface BevyStyle {
   pointerEvents?: "none" | "auto";
 
   // Image
+  /** Nine-slice insets in pixels, accepting one to four values. Overrides objectFit. */
+  imageSlice?: string | number;
+  /** fill/stretch use Bevy Stretch. Other values use Bevy Auto. */
   objectFit?: "fill" | "contain" | "cover" | "none" | "scale-down" | "stretch" | "auto";
   tint?: string;
   tintColor?: string;
@@ -157,9 +181,9 @@ export interface BevyStyle {
    */
   checked?: BevyStyle;
   /**
-   * Host-side transitions for color/numeric props between interaction states.
-   * String: `"backgroundColor 100ms"` or `"backgroundColor 100ms, opacity 200ms"`.
-   * Object: `{ backgroundColor: 100 }` (values in milliseconds).
+   * Host-side transitions for colors, opacity, tint, scale, rotate, translateX and translateY.
+   * Examples include `"scale 100ms ease-out"` and `"backgroundColor 100ms, opacity 200ms"`.
+   * Use `{ backgroundColor: 100 }` for millisecond durations.
    */
   transition?: string | Record<string, number | string>;
 }

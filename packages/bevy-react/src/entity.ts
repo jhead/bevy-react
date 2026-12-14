@@ -20,7 +20,7 @@ export type BevyHostInstance = {
 export type EntityId = {
   /** Packed index + generation (`Entity::to_bits()`). */
   bits: number;
-  /** Entity index (low 32 bits). */
+  /** Bevy Entity::index(). */
   index: number;
   /** Entity generation (high 32 bits). */
   generation: number;
@@ -28,10 +28,13 @@ export type EntityId = {
   nodeId: number;
 };
 
-/** Decode Bevy's `Entity::to_bits` packing: `index | (generation << 32)`. */
+/** Decode Bevy 0.17 handles. The encoding is specific to this Bevy version. */
 export function entityFromBits(bits: number, nodeId: number): EntityId {
-  // Use unsigned 32-bit split without BigInt for Boa-friendly math.
-  const index = bits >>> 0;
+  if (!Number.isSafeInteger(bits) || bits < 0) {
+    throw new RangeError("Entity bits must be a nonnegative safe integer");
+  }
+  // Bevy 0.17 stores EntityRow as a NonMaxU32, which inverts all bits.
+  const index = ~bits >>> 0;
   const generation = Math.floor(bits / 0x1_0000_0000) >>> 0;
   return { bits, index, generation, nodeId };
 }
@@ -45,7 +48,7 @@ export function resolveEntity(nodeId: number): EntityId | null {
     return null;
   }
   const bits = __react_entity_id(nodeId);
-  if (bits == null || Number.isNaN(bits)) {
+  if (bits == null || !Number.isSafeInteger(bits) || bits < 0) {
     return null;
   }
   return entityFromBits(bits, nodeId);
@@ -75,28 +78,23 @@ export function useEntity(
       return;
     }
 
+    // The mapping becomes available after Bevy processes CreateNode. Once
+    // resolved the node keeps the same entity for the rest of its lifetime.
+    let handle: number | undefined;
     const tick = () => {
       const resolved = resolveEntity(nodeId);
-      setEntity((prev) => {
-        if (resolved == null) return null;
-        if (
-          prev &&
-          prev.bits === resolved.bits &&
-          prev.nodeId === resolved.nodeId
-        ) {
-          return prev;
-        }
-        return resolved;
-      });
+      setEntity(resolved);
+      if (!resolved && typeof __react_entity_id === "function") {
+        handle = setTimeout(tick, 16);
+      }
     };
-
     tick();
-    // Entity mapping lands after Bevy processes CreateNode — poll briefly.
-    const handle = setInterval(tick, 16);
-    return () => clearInterval(handle);
+    return () => {
+      if (handle != null) clearTimeout(handle);
+    };
   }, [nodeId]);
 
-  return entity;
+  return entity?.nodeId === nodeId ? entity : null;
 }
 
 /**

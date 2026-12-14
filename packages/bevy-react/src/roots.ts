@@ -1,8 +1,11 @@
 import type { ReactNode } from "react";
-import { injectBevyReactDevTools } from "./devtools";
+import { cancelPendingCalls } from "./bridge";
+import { registerRootEvents, unregisterRootEvents } from "./events";
+import { injectBevyReactDevTools, releaseDevTools } from "./devtools";
 import { reportErrorToHost, withErrorBoundary } from "./ErrorBoundary";
 import {
   bindEventReconciler,
+  unbindEventReconciler,
   createBevyReconciler,
   setInstanceLookup,
   type BevyInstanceMap,
@@ -85,17 +88,17 @@ export function ensureRoot(
     null, // hydration callbacks
     false, // isStrictMode
     null, // concurrentUpdatesByDefaultOverride
-    "", // identifierPrefix
-    (error) => {
-      // Loud by default — silent recoverable errors made blank screens undebugable.
-      reportErrorToHost(error);
-    },
+    rootId, // identifierPrefix for useId across roots
+    (error, info) => reportErrorToHost(error, info),
+    () => {}, // BevyErrorBoundary reports caught errors with component stacks
+    (error, info) => reportErrorToHost(error, info),
     null // transitionCallbacks
   );
 
   injectBevyReactDevTools(reconciler);
   // Keyboard/click setState must run as discrete + flushSyncWork.
-  bindEventReconciler(reconciler);
+  bindEventReconciler(rootId, reconciler);
+  registerRootEvents(rootId);
 
   const state: BevyRootState = {
     rootId,
@@ -115,16 +118,15 @@ export function ensureRoot(
 export function renderRoot(
   element: ReactNode,
   rootId: string,
-  options?: BevyRootOptions
+  options?: BevyRootOptions,
+  onError?: (message: string) => void
 ): void {
   const root = ensureRoot(rootId, options);
   root.reconciler.updateContainer(
-    withErrorBoundary(element),
+    withErrorBoundary(element, onError),
     root.fiberRoot,
     null,
-    () => {
-      console.log("[bevy-react] Render complete for root", rootId);
-    }
+    null
   );
 }
 
@@ -140,18 +142,20 @@ export function unmountRoot(rootId: string): void {
 
   // Unmount through the reconciler so effects clean up. Host destroy RPCs may
   // no-op if the Bevy ReactRoot entity is already gone — that is intentional.
-  root.reconciler.updateContainer(null, root.fiberRoot, null, () => {
-    console.log("[bevy-react] Unmount complete for root", rootId);
-  });
-
-  // react-reconciler 0.32 exposes flushSyncWork at runtime; types omit it.
-  const flushSyncWork = (
-    root.reconciler as BevyReconciler & { flushSyncWork?: () => void }
-  ).flushSyncWork;
-  flushSyncWork?.();
-
-  root.instanceMap.clear();
-  roots.delete(rootId);
+  try {
+    root.reconciler.updateContainerSync(null, root.fiberRoot, null, null);
+    root.reconciler.flushSyncWork();
+    root.reconciler.flushPassiveEffects();
+  } finally {
+    unregisterRootEvents(rootId);
+    unbindEventReconciler(rootId);
+    root.instanceMap.clear();
+    roots.delete(rootId);
+    if (roots.size === 0) {
+      cancelPendingCalls();
+      releaseDevTools();
+    }
+  }
 }
 
 /**

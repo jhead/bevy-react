@@ -67,10 +67,12 @@ function formatErrorStack(
 
 type ErrorBoundaryProps = {
   children?: ReactNode;
+  fallback?: ReactNode;
+  onError?: (message: string) => void;
 };
 
 type ErrorBoundaryState = {
-  error: Error | null;
+  failed: boolean;
 };
 
 /**
@@ -81,26 +83,26 @@ export class BevyErrorBoundary extends Component<
   ErrorBoundaryProps,
   ErrorBoundaryState
 > {
-  state: ErrorBoundaryState = { error: null };
+  state: ErrorBoundaryState = { failed: false };
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    return { error };
+  static getDerivedStateFromError(): ErrorBoundaryState {
+    return { failed: true };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
+    this.props.onError?.(formatErrorMessage(error));
     reportErrorToHost(error, { componentStack: info.componentStack });
   }
 
   render(): ReactNode {
-    if (this.state.error) {
-      // Host overlay shows the details; keep the React tree empty for this root.
-      return null;
+    if (this.state.failed) {
+      return this.props.fallback ?? null;
     }
     return this.props.children ?? null;
   }
 }
 
 /** Wrap an element tree so render failures surface in the Bevy overlay. */
-export function withErrorBoundary(element: ReactNode): ReactNode {
-  return createElement(BevyErrorBoundary, null, element);
+export function withErrorBoundary(element: ReactNode, onError?: (message: string) => void): ReactNode {
+  return createElement(BevyErrorBoundary, { onError }, element);
 }

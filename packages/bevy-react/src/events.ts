@@ -35,6 +35,21 @@ type EventDispatcher = (
 
 declare function __react_register_event_dispatcher(callback: EventDispatcher): void;
 
+// Each ESM bundle has its own instance lookup and reconciler. Route the
+// single host callback to the renderer that mounted the target root.
+const realm = globalThis as typeof globalThis & {
+  __bevyReactRoutes?: Map<string, typeof dispatchEvent>;
+};
+const routes = (realm.__bevyReactRoutes ??= new Map<string, typeof dispatchEvent>());
+
+export function registerRootEvents(rootId: string): void {
+  routes.set(rootId, dispatchEvent);
+}
+
+export function unregisterRootEvents(rootId: string): void {
+  if (routes.get(rootId) === dispatchEvent) routes.delete(rootId);
+}
+
 /**
  * Forward host events into the reconciler's per-root instance map.
  * Event type names match what Rust enqueues: click, press, release, focus, blur,
@@ -46,12 +61,12 @@ export function hostDispatchEvent(
   eventType: string,
   payload: HostEventPayload
 ): void {
-  dispatchEvent(rootId, nodeId, eventType, payload ?? undefined);
+  routes.get(rootId)?.(rootId, nodeId, eventType, payload ?? undefined);
 }
 
 /**
  * Register the host→JS callback with the Rust native bridge.
- * Safe to call multiple times; last registration wins.
+ * Safe to call multiple times across independent bundles.
  */
 export function installEventDispatcher(): void {
   if (typeof __react_register_event_dispatcher !== "function") {

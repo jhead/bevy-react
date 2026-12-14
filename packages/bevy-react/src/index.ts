@@ -24,6 +24,8 @@ export * from "./types";
 // Export Bevy UI components
 export * from "./components";
 
+export { createTheme, useViewport, type Viewport } from "./theme";
+
 export { installEventDispatcher, hostDispatchEvent, requestFocus, requestBlur } from "./events";
 export type {
   HostEventPayload,
@@ -113,7 +115,7 @@ export interface BevyReactAppOptions {
 }
 
 export interface BevyReactApp {
-  render: (rootId: string) => void;
+  render: (rootId: string, onError?: (message: string) => void) => void;
   dispatchEvent: typeof dispatchEvent;
   unmount: (rootId: string) => void;
 }
@@ -127,11 +129,12 @@ setInstanceLookup(getInstance);
 function render(
   element: ReactNode,
   rootId: string,
-  options?: BevyReactAppOptions
+  options?: BevyReactAppOptions,
+  onError?: (message: string) => void
 ): void {
   installEventDispatcher();
   installBridgeDispatcher();
-  renderRoot(element, rootId, options);
+  renderRoot(element, rootId, options, onError);
 }
 
 export function createBevyApp(
@@ -142,7 +145,7 @@ export function createBevyApp(
   installBridgeDispatcher();
   return {
     dispatchEvent,
-    render: (rootId: string) => render(element, rootId, options),
+    render: (rootId, onError) => render(element, rootId, options, onError),
     unmount: (rootId: string) => unmountRoot(rootId),
   };
 }

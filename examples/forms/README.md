@@ -1,26 +1,22 @@
-# Forms / Settings Example
+# Settings form
 
-![Forms screenshot](../../docs/media/forms.png)
+Type a display name and an email address, toggle sound effects, drag the volume slider and select a quality level. [App.tsx](ui/src/App.tsx) keeps the form and validation state in React.
 
-Settings-style panel exercising TextInput, Checkbox, Slider, and Select.
+![Settings form](../../docs/media/forms.png)
 
-## How to run
+## Run from the repository root
 
-```bash
-cd ui
-pnpm install --ignore-scripts
-pnpm dev
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter bevy-react build
+pnpm --dir examples/forms/ui dev
 ```
 
-In another terminal:
+In another terminal, run `cargo run -p forms`. To use an embedded UI instead, stop Vite and build the [release version](../../docs/BUILD.md).
 
-```bash
-cargo run --manifest-path examples/forms/Cargo.toml
+```sh
+pnpm --dir examples/forms/ui build
+cargo run --release -p forms
 ```
 
-## Production bundle
-
-```bash
-cd examples/forms/ui && pnpm build
-cargo run --manifest-path examples/forms/Cargo.toml --release
-```
+Text selection uses an in-process clipboard. See [the Rust host](src/main.rs) and [Boa compatibility](../../docs/BOA_COMPAT.md).

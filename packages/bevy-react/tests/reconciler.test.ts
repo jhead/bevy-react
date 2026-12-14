@@ -34,7 +34,7 @@ function createRenderer(
     instanceMap,
     binaryOps: options?.binaryOps,
   });
-  bindEventReconciler(reconciler);
+  bindEventReconciler(ROOT_ID, reconciler);
   setInstanceLookup((rootId, nodeId) =>
     rootId === ROOT_ID ? instanceMap.get(nodeId) : undefined
   );
@@ -47,6 +47,8 @@ function createRenderer(
     false,
     null,
     "",
+    () => {},
+    () => {},
     () => {},
     null
   );
@@ -305,8 +307,70 @@ describe("reconciler host config RPC sequences", () => {
     }
   });
 
-  it("reorders keyed children via append_child (move to end)", () => {
+  it("preserves a styled host while a Suspense fallback is visible", () => {
+    const { render, instanceMap } = createRenderer(mock);
+    const pending = new Promise<void>(() => {});
+    function Maybe({ blocked }: { blocked: boolean }) {
+      if (blocked) throw pending;
+      return React.createElement("bevy-node", { style: { width: 100 } });
+    }
+    const tree = (blocked: boolean) => React.createElement(
+      React.Suspense,
+      { fallback: React.createElement("bevy-text", null, "Loading") },
+      React.createElement(Maybe, { blocked })
+    );
+    render(tree(false));
+    const [id] = instanceMap.keys();
+    render(tree(true));
+    render(tree(false));
+    expect([...instanceMap.keys()]).toEqual([id]);
+    const styles = mock.calls.flatMap(call =>
+      call.op === "update_node" && call.nodeId === id ? [JSON.parse(call.propsJson).style] : []
+    );
+    expect(styles).toEqual([{ width: 100, display: "none" }, { width: 100 }]);
+  });
+
+  it("updates folded text without replacing the host's style", () => {
     const { render } = createRenderer(mock);
+    const tree = (label: string) => React.createElement(
+      "bevy-text",
+      { style: { fontSize: 20 } },
+      React.createElement(React.Fragment, null, "Score ", label)
+    );
+    render(tree("1"));
+    mock.reset();
+    render(tree("2"));
+    expect(mock.ops()).toEqual(["update_text"]);
+    expect(mock.calls[0]).toMatchObject({ content: "Score 2" });
+  });
+
+  it("drops aborted work without allocating host nodes", () => {
+    const { render, instanceMap } = createRenderer(mock);
+    function Fail(): never { throw new Error("aborted render"); }
+    render(React.createElement("bevy-node", null, React.createElement("bevy-text"), React.createElement(Fail)));
+    expect(instanceMap.size).toBe(0);
+    expect(mock.ops()).toEqual([]);
+  });
+
+  it("keeps React refs local and clears raw text descendants on unmount", () => {
+    const { render, instanceMap, unmount } = createRenderer(mock);
+    const ref = React.createRef<{ nodeId: number }>();
+    const tree = (width: number) => React.createElement("bevy-button", { ref, style: { width } }, "Hello");
+    render(tree(10));
+    expect(instanceMap.size).toBe(2);
+    expect(ref.current?.nodeId).toBeGreaterThan(0);
+    render(tree(20));
+    expect(mock.ops()).toContain("update_node");
+    for (const call of mock.calls) {
+      if ("propsJson" in call) expect(JSON.parse(call.propsJson)).not.toHaveProperty("ref");
+    }
+    unmount();
+    expect(instanceMap.size).toBe(0);
+    expect(ref.current).toBeNull();
+  });
+
+  it("reorders keyed children via append_child (move to end)", () => {
+    const { render, instanceMap } = createRenderer(mock);
     render(
       React.createElement(
         "bevy-node",
@@ -338,6 +402,9 @@ describe("reconciler host config RPC sequences", () => {
     );
 
     expect(mock.ops()).toEqual(["append_child"]);
+    const node = instanceMap.get(parent.nodeId);
+    expect(node && "children" in node && node.children.map(c => c.nodeId))
+      .toEqual([textCreates[1]!.nodeId, idA]);
     expect(mock.calls[0]).toMatchObject({
       op: "append_child",
       rootId: ROOT_ID,
@@ -442,7 +509,7 @@ describe("reconciler host config RPC sequences", () => {
     ).toBe(true);
   });
 
-  it("list shuffle + delete triggers removeChild, reorder, and duplicate destroy", () => {
+  it("list shuffle + delete destroys each removed subtree once", () => {
     const { render } = createRenderer(mock);
 
     const initial = [
@@ -475,16 +542,8 @@ describe("reconciler host config RPC sequences", () => {
       ops.includes("insert_before") || ops.includes("append_child")
     ).toBe(true);
 
-    const duplicateIds = mock.duplicateDestroys();
-    expect(duplicateIds.length).toBeGreaterThanOrEqual(1);
-
-    for (const id of duplicateIds) {
-      expect(mock.destroyCounts.get(id)).toBeGreaterThanOrEqual(2);
-      expect(mock.liveIds.has(id)).toBe(false);
-    }
-
-    const destroyCalls = mock.calls.filter((c) => c.op === "destroy_node");
-    expect(destroyCalls.length).toBeGreaterThanOrEqual(2);
+    expect(mock.duplicateDestroys()).toEqual([]);
+    expect(mock.calls.filter((c) => c.op === "destroy_node")).toHaveLength(1);
   });
 });
 

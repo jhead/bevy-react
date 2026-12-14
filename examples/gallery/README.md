@@ -1,33 +1,20 @@
-# Component Gallery
+# Component gallery
 
-Poor-man's Storybook: buttons, text, slider, checkbox, inputs, and layout samples.
+Browse the button, text, input, slider, checkbox and layout samples in [App.tsx](ui/src/App.tsx). This example enables the local WebSocket inspector on `127.0.0.1:8098`.
 
-With the plugin `devtools` feature enabled (default for this example), the host
-exposes a debug WebSocket on `ws://127.0.0.1:8098`. See [docs/DEVTOOLS.md](../../docs/DEVTOOLS.md).
+## Run from the repository root
 
-## How to run
-
-```bash
-cd ui
-pnpm install --ignore-scripts
-pnpm dev
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter bevy-react build
+pnpm --dir examples/gallery/ui dev
 ```
 
-In another terminal:
+In another terminal, run `cargo run -p gallery`. To use an embedded UI instead, stop Vite and build the [release version](../../docs/BUILD.md).
 
-```bash
-cargo run --manifest-path examples/gallery/Cargo.toml
+```sh
+pnpm --dir examples/gallery/ui build
+cargo run --release -p gallery
 ```
 
-## Production bundle
-
-```bash
-cd examples/gallery/ui && pnpm build
-cargo run --manifest-path examples/gallery/Cargo.toml --release
-```
-
-## Inspector (optional)
-
-```bash
-cargo run --manifest-path examples/gallery/Cargo.toml --features egui
-```
+For the egui entity inspector, run `cargo run -p gallery --features egui` while Vite is running. See [the Rust host](src/main.rs) and [DevTools](../../docs/DEVTOOLS.md).

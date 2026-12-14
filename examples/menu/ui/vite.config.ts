@@ -7,6 +7,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig(({ mode }) => ({
   plugins: [react()],
+  // The entry is loaded by Boa, so Vite has no index.html to scan.
+  optimizeDeps: {
+    entries: ['src/main.tsx'],
+  },
   resolve: {
     dedupe: ['react'],
   },

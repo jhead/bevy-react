@@ -13,11 +13,11 @@ export interface SliderProps {
   onChange: (value: number) => void;
   min?: number;
   max?: number;
-  /** Keyboard / track step size (default 1) */
+  /** Keyboard step size (default 1). Dragging is continuous. */
   step?: number;
   /**
-   * Layout axis. Bevy 0.17 headless Slider drag/keyboard is horizontal-only;
-   * `vertical` still lays out the thumb on Y for visuals.
+   * Vertical sliders increase from bottom to top. Drag the track or thumb,
+   * or use ArrowUp / ArrowDown and Home / End while focused.
    */
   orientation?: "horizontal" | "vertical";
   /** Show numeric value label */
@@ -30,13 +30,13 @@ export interface SliderProps {
 }
 
 /**
- * Slider mapped to Bevy's headless `ui_widgets::Slider`.
+ * Slider backed by Bevy's `SliderValue` and `ValueChange`.
  *
  * Host owns drag / keyboard interaction; React supplies track/fill/thumb look.
  * Thumb travel percent is positioned by the host from `SliderValue`.
  *
  * The `bevy-slider` entity is the track only (not the value label) so Bevy's
- * drag math uses the correct width.
+ * drag math uses the track dimensions.
  */
 export function Slider({
   value,
@@ -137,7 +137,7 @@ export function Slider({
         left: 0,
         right: 0,
         top: 0,
-        bottom: THUMB_SIZE,
+        bottom: thumbStyle?.height ?? THUMB_SIZE,
       }
     : {
         position: "absolute",

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use bevy::app::AppExit;
 use bevy::prelude::*;
-use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
 pub struct AutoScreenshotPlugin;
 
@@ -72,10 +72,7 @@ fn auto_screenshot_system(
                 info!("Screenshot ready at {}; exiting", path.display());
                 exit.write(AppExit::Success);
             } else if elapsed > 15.0 {
-                error!(
-                    "Timed out waiting for screenshot at {}",
-                    path.display()
-                );
+                error!("Timed out waiting for screenshot at {}", path.display());
                 exit.write(AppExit::error());
             }
         }

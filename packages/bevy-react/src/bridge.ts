@@ -10,20 +10,56 @@
  * and call results reach subscribers / resolvers.
  */
 
-import { useRef, useSyncExternalStore } from "react";
+import { useCallback, useRef, useSyncExternalStore } from "react";
 
 type BridgeDispatcher = (channel: string, value: unknown) => void;
 type BridgeCallResolver = (callId: number, value: unknown) => void;
 type BridgeListener = (value: unknown) => void;
 
-const listeners = new Map<string, Set<BridgeListener>>();
-const snapshots = new Map<string, unknown>();
+type PendingCall = {
+  owner: object;
+  timeout: number;
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+};
 
-let nextCallId = 1;
-const pendingCalls = new Map<
-  number,
-  { resolve: (value: unknown) => void; reject: (reason?: unknown) => void }
->();
+// Independently bundled renderers run in one Boa realm. Keep one state store
+// and one request ID space there, while retaining ownership for teardown.
+type BridgeState = {
+  listeners: Map<string, Set<BridgeListener>>;
+  snapshots: Map<string, unknown>;
+  nextCallId: number;
+  pendingCalls: Map<number, PendingCall>;
+  installed?: typeof __react_register_bridge_dispatcher;
+};
+const realm = globalThis as typeof globalThis & {
+  __bevyReactBridge?: BridgeState;
+};
+const bridge: BridgeState = (realm.__bevyReactBridge ??= {
+  listeners: new Map(),
+  snapshots: new Map(),
+  nextCallId: 1,
+  pendingCalls: new Map(),
+});
+const { listeners, snapshots, pendingCalls } = bridge;
+const owner = {};
+
+function rejectPending(id: number, error: unknown): void {
+  const call = pendingCalls.get(id);
+  if (!call) return;
+  pendingCalls.delete(id);
+  clearTimeout(call.timeout);
+  call.reject(error);
+}
+
+/** Cancel unresolved promises when this bundle's last root is unmounted. */
+export function cancelPendingCalls(): void {
+  for (const [id, call] of pendingCalls) {
+    if (call.owner === owner) {
+      rejectPending(id, new Error("React application unmounted"));
+    }
+  }
+}
 
 declare function __react_register_bridge_dispatcher(
   callback: BridgeDispatcher
@@ -43,8 +79,12 @@ function notify(channel: string, value: unknown): void {
   if (!set) {
     return;
   }
-  for (const listener of set) {
-    listener(value);
+  for (const listener of [...set]) {
+    try {
+      listener(value);
+    } catch (error) {
+      console.error("[bevy-react] Bridge listener failed", channel, error);
+    }
   }
 }
 
@@ -64,6 +104,7 @@ export function hostResolveBridgeCall(callId: number, value: unknown): void {
     return;
   }
   pendingCalls.delete(callId);
+  clearTimeout(pending.timeout);
   if (
     value !== null &&
     typeof value === "object" &&
@@ -85,8 +126,9 @@ export function installBridgeDispatcher(): void {
     console.warn(
       "[bevy-react] __react_register_bridge_dispatcher is not available yet"
     );
-  } else {
+  } else if (bridge.installed !== __react_register_bridge_dispatcher) {
     __react_register_bridge_dispatcher(hostDispatchBridge);
+    bridge.installed = __react_register_bridge_dispatcher;
   }
 
   if (typeof __react_register_bridge_call_resolver !== "function") {
@@ -106,16 +148,26 @@ export function subscribeBridge(
   channel: string,
   listener: BridgeListener
 ): () => void {
+  const unsubscribe = listen(channel, listener);
+  if (snapshots.has(channel)) {
+    try {
+      listener(snapshots.get(channel));
+    } catch (error) {
+      unsubscribe();
+      throw error;
+    }
+  }
+  return unsubscribe;
+}
+
+// useSyncExternalStore checks the current snapshot itself at subscription.
+function listen(channel: string, listener: BridgeListener): () => void {
   let set = listeners.get(channel);
   if (!set) {
     set = new Set();
     listeners.set(channel, set);
   }
   set.add(listener);
-
-  if (snapshots.has(channel)) {
-    listener(snapshots.get(channel));
-  }
 
   return () => {
     set!.delete(listener);
@@ -135,24 +187,40 @@ export function getBridgeState<T = unknown>(channel: string): T | undefined {
 /**
  * Invoke a Rust handler registered with `ReactBridge::register`.
  * Returns a Promise that resolves with the handler's JSON return value
- * after the next Bevy frame flush.
+ * after the next Bevy frame flush. The default timeout is 30 seconds. A
+ * timeout discards a late result but cannot undo an executed Rust command.
  */
 export function callNative<T = unknown>(
   name: string,
-  args?: unknown
+  args?: unknown,
+  { timeoutMs = 30_000 }: { timeoutMs?: number } = {}
 ): Promise<T> {
   if (typeof __react_call !== "function") {
     console.warn("[bevy-react] __react_call is not available yet");
     return Promise.reject(new Error("__react_call is not available"));
   }
 
-  const callId = nextCallId++;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return Promise.reject(new RangeError("timeoutMs must be positive and finite"));
+  }
+  const callId = bridge.nextCallId++;
   return new Promise<T>((resolve, reject) => {
+    const json = JSON.stringify(args ?? null);
+    if (json === undefined) throw new TypeError("Native command arguments must be JSON");
+    const timeout = setTimeout(() => {
+      rejectPending(callId, new Error(`Native command '${name}' timed out`));
+    }, timeoutMs);
     pendingCalls.set(callId, {
+      owner,
+      timeout,
       resolve: (value) => resolve(value as T),
       reject,
     });
-    __react_call(name, JSON.stringify(args ?? null), callId);
+    try {
+      __react_call(name, json, callId);
+    } catch (error) {
+      rejectPending(callId, error);
+    }
   });
 }
 
@@ -174,26 +242,27 @@ export function useBridgeState<T, S = T>(
   initial: T,
   selector?: (state: T) => S
 ): S {
-  const select = selector ?? ((state: T) => state as unknown as S);
-  const cacheRef = useRef<{ raw: T; selected: S } | null>(null);
+  const select = (state: T) => selector ? selector(state) : state as unknown as S;
+  const cacheRef = useRef<{ raw: T; selected: S; selector: typeof selector } | null>(null);
 
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => listen(channel, onStoreChange),
+    [channel]
+  );
   return useSyncExternalStore(
-    (onStoreChange) =>
-      subscribeBridge(channel, () => {
-        onStoreChange();
-      }),
+    subscribe,
     () => {
-      const raw = (getBridgeState<T>(channel) ?? initial) as T;
+      const raw = snapshots.has(channel) ? snapshots.get(channel) as T : initial;
       const cached = cacheRef.current;
-      if (cached && Object.is(cached.raw, raw)) {
+      if (cached && cached.selector === selector && Object.is(cached.raw, raw)) {
         return cached.selected;
       }
       const selected = select(raw);
       if (cached && Object.is(cached.selected, selected)) {
-        cacheRef.current = { raw, selected: cached.selected };
+        cacheRef.current = { raw, selected: cached.selected, selector };
         return cached.selected;
       }
-      cacheRef.current = { raw, selected };
+      cacheRef.current = { raw, selected, selector };
       return selected;
     },
     () => select(initial)

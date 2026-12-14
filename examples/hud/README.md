@@ -1,31 +1,22 @@
-# HUD Example
+# Player HUD
 
-![HUD screenshot](../../docs/media/hud.png)
+Click **+10 Score** or **Heal**. [The UI](ui/src/App.tsx) reads player stats with `useResource` and calls Rust through generated TypeScript functions.
 
-Binds Bevy ECS player stats into React via [`ReactBridge`](../../docs/BRIDGE.md):
+![Player HUD](../../docs/media/hud.png)
 
-- Rust registers `PlayerStats` with `register_resource_store("hud")`
-- React reads with `useResource('hud', …)` (HP ratio derived on the TS side)
-- Buttons call typed wrappers `addScore` / `heal` (generated from Rust command metadata)
-- Shared JSON shape: `bridge-types` package ← `ts-rs` from `src/bridge_types.rs` (regen: `./scripts/generate-bridge-types.sh`)
+## Run from the repository root
 
-## How to run
-
-```bash
-cd ui
-pnpm install --ignore-scripts
-pnpm dev
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter bevy-react build
+pnpm --dir examples/hud/ui dev
 ```
 
-In another terminal:
+In another terminal, run `cargo run -p hud`. To use an embedded UI instead, stop Vite and build the [release version](../../docs/BUILD.md).
 
-```bash
-cargo run --manifest-path examples/hud/Cargo.toml
+```sh
+pnpm --dir examples/hud/ui build
+cargo run --release -p hud
 ```
 
-## Production bundle
-
-```bash
-cd examples/hud/ui && pnpm build
-cargo run --manifest-path examples/hud/Cargo.toml --release
-```
+[The host](src/main.rs) registers [the resource and commands](src/bridge_types.rs). Run `./scripts/generate-bridge-types.sh` after changing the schema and commit the updated [bindings](../../packages/bridge-types/src/). See [the data bridge guide](../../docs/BRIDGE.md).

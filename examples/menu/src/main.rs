@@ -1,8 +1,5 @@
 use bevy::prelude::*;
-use bevy_react::{
-    ReactBundle, ReactHmrRoot, ReactPlugin, ReactScriptSource, ViteDevSource,
-    js_bevy::JsPlugin,
-};
+use bevy_react::{ReactBundle, ReactHmrRoot, ReactPlugin, js_bevy::JsPlugin};
 
 #[path = "../../common/auto_screenshot.rs"]
 mod auto_screenshot;
@@ -20,22 +17,15 @@ fn main() {
 fn setup(mut commands: Commands) {
     commands.spawn(Camera2d);
 
-    let js_source = ReactScriptSource::auto_with(
-        || {
-            ViteDevSource::default()
-                .with_module_name("bevy-react-menu-vite")
-                .with_entry_point("src/main.tsx")
-                .into()
-        },
-        || {
-            ReactScriptSource::from_path(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/ui/dist/app.js"
-            ))
-            .expect(
-                "Release builds need examples/menu/ui/dist/app.js — run `pnpm build` there",
-            )
-        },
+    #[cfg(debug_assertions)]
+    let js_source = bevy_react::ViteDevSource::default()
+        .with_module_name("bevy-react-menu-vite")
+        .with_entry_point("src/main.tsx")
+        .into();
+    #[cfg(not(debug_assertions))]
+    let js_source = bevy_react::ReactScriptSource::from_embedded(
+        "bevy-react-menu",
+        include_str!("../ui/dist/app.js"),
     );
 
     commands.spawn((

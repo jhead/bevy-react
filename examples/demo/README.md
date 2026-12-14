@@ -1,39 +1,22 @@
-# Demo Example
+# Counter and text input
 
-![Demo screenshot](../../docs/media/demo.png)
+Mount a React panel on the right side of a Bevy window. Click **Increment**, type in the field and edit the label in [App.tsx](ui/src/App.tsx) to see Vite reload it.
 
-This simple React + Vite + Typescript demo shows:
-- How to spawn the React UI in Bevy, mount it to a specific area, and specify the JS source to load
-- Basic components available to use in React, including styling props
-- Vite hot reloading support
+![Counter and text input](../../docs/media/demo.png)
 
-The `ui` project was created using `npm create vite@latest` for React + Typescript, with some code/assets removed (SVGs, CSS, etc.).
+## Run from the repository root
 
-## How to run it
-
-Start the Vite dev server:
-
-```bash
-cd ui
-npm install --ignore-scripts
-npm run dev
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter bevy-react build
+pnpm --dir examples/demo/ui dev
 ```
 
-In another terminal, run the Bevy app:
+In another terminal, run `cargo run -p demo`. To use an embedded UI instead, stop Vite and build the [release version](../../docs/BUILD.md).
 
-```
-cargo run
-```
-
-You should see the React UI loaded and rendered on the right side of the Bevy window.
-
-At this point, you can edit the `ui` React/Typescript code, save, and it should automatically hot reload in Bevy!
-
-## Production bundle
-
-```bash
-cd ui && pnpm build   # writes dist/app.js
-cargo run --release   # loads dist/app.js via ReactScriptSource::auto_with
+```sh
+pnpm --dir examples/demo/ui build
+cargo run --release -p demo
 ```
 
-See [docs/BUILD.md](../../docs/BUILD.md) for the Vite single-ESM template and AssetServer / `include_str!` options.
+See [the Rust host](src/main.rs) and [the setup guide](../../docs/GETTING_STARTED.md).

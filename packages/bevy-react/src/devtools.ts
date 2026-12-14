@@ -124,7 +124,7 @@ function serializeProps(
   if (!props) return undefined;
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(props)) {
-    if (key === "children") continue;
+    if (key === "children" || key === "ref") continue;
     if (typeof value === "function") {
       out[key] = "[Function]";
       continue;
@@ -335,17 +335,22 @@ function ensureGlobalApi(): void {
   // Auto-connect to the Rust debug bridge when the WebSocket shim is present.
   // Failures are silent — production / missing feature just skips the bridge.
   try {
-    if (typeof WebSocket === "function") {
+    if ((globalThis as { __BEVY_REACT_DEVTOOLS?: boolean }).__BEVY_REACT_DEVTOOLS && typeof WebSocket === "function") {
       connectDevToolsBridge();
     }
   } catch (err) {
     console.warn("[bevy-react] DevTools bridge auto-connect failed:", err);
   }
 
-  console.log(
-    "[bevy-react] DevTools ready — dump via __bevyReactDevTools.dump() / dumpFibers(), " +
-      `bridge ws://127.0.0.1:${BEVY_REACT_DEVTOOLS_PORT} (RDT-shaped events + legacy tree)`
-  );
+}
+
+/** Release sockets, polling and our global dump hooks on final unmount. */
+export function releaseDevTools(): void {
+  disconnectDevToolsBridge();
+  attached = false;
+  if (globalThis.__bevyReactDevTools?.dump === getDevToolsSnapshot) {
+    globalThis.__bevyReactDevTools = undefined;
+  }
 }
 
 /**
@@ -402,6 +407,7 @@ export function connectDevToolsBridge(
   ws.onclose = () => {
     if (bridgeSocket === ws) {
       bridgeSocket = null;
+      disconnectDevToolsBridge();
     }
   };
 

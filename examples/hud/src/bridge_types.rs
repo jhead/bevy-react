@@ -4,10 +4,9 @@
 //! Commands are defined once via [`BridgeCommandSet`] (meta + handlers together).
 
 use bevy::prelude::*;
-use bevy_react::{
-    BridgeCommandMeta, BridgeCommandSet, GeneratedBridgeTs, ReactBridge,
-    assert_bridge_typescript_fresh,
-};
+use bevy_react::{BridgeCommandMeta, BridgeCommandSet, ReactBridge};
+#[cfg(test)]
+use bevy_react::{GeneratedBridgeTs, assert_bridge_typescript_fresh};
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -27,12 +26,7 @@ pub struct PlayerStats {
 pub fn hud_bridge_commands() -> BridgeCommandSet {
     BridgeCommandSet::new()
         .command(
-            BridgeCommandMeta::new(
-                "add_score",
-                "addScore",
-                "number",
-                "{ score: number }",
-            ),
+            BridgeCommandMeta::new("add_score", "addScore", "number", "{ score: number }"),
             |world, args| {
                 let points = args.as_i64().unwrap_or(10) as u32;
                 let score = if let Some(mut stats) = world.get_resource_mut::<PlayerStats>() {
@@ -65,12 +59,15 @@ pub fn apply_hud_bridge(bridge: &ReactBridge) {
 }
 
 /// Serde / JSON object keys for `PlayerStats` (field declaration order).
+#[cfg(test)]
 pub const PLAYER_STATS_KEYS: &[&str] = &["hp", "max_hp", "score"];
 
+#[cfg(test)]
 pub fn hud_generated_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/bridge-types/src")
 }
 
+#[cfg(test)]
 pub fn hud_bridge_ts_bundle() -> GeneratedBridgeTs {
     GeneratedBridgeTs::new()
         .with_type::<PlayerStats>("PlayerStats.ts")
@@ -98,10 +95,7 @@ mod tests {
         let obj = value.as_object().expect("object");
         let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
         assert_eq!(keys, PLAYER_STATS_KEYS);
-        assert_eq!(
-            value,
-            json!({ "hp": 80, "max_hp": 100, "score": 1200 })
-        );
+        assert_eq!(value, json!({ "hp": 80, "max_hp": 100, "score": 1200 }));
     }
 
     #[test]

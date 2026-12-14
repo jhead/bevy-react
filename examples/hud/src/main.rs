@@ -8,10 +8,7 @@
 //! `docs/BRIDGE.md` and `./scripts/generate-bridge-types.sh`.
 
 use bevy::prelude::*;
-use bevy_react::{
-    ReactBridge, ReactBundle, ReactHmrRoot, ReactPlugin, ReactScriptSource, ViteDevSource,
-    js_bevy::JsPlugin,
-};
+use bevy_react::{ReactBridge, ReactBundle, ReactHmrRoot, ReactPlugin, js_bevy::JsPlugin};
 
 #[path = "../../common/auto_screenshot.rs"]
 mod auto_screenshot;
@@ -38,20 +35,15 @@ fn main() {
 fn setup_ui(mut commands: Commands) {
     commands.spawn(Camera2d);
 
-    let js_source = ReactScriptSource::auto_with(
-        || {
-            ViteDevSource::default()
-                .with_module_name("bevy-react-hud-vite")
-                .with_entry_point("src/main.tsx")
-                .into()
-        },
-        || {
-            ReactScriptSource::from_path(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/ui/dist/app.js"
-            ))
-            .expect("Release builds need examples/hud/ui/dist/app.js — run `pnpm build` there")
-        },
+    #[cfg(debug_assertions)]
+    let js_source = bevy_react::ViteDevSource::default()
+        .with_module_name("bevy-react-hud-vite")
+        .with_entry_point("src/main.tsx")
+        .into();
+    #[cfg(not(debug_assertions))]
+    let js_source = bevy_react::ReactScriptSource::from_embedded(
+        "bevy-react-hud",
+        include_str!("../ui/dist/app.js"),
     );
 
     commands.spawn((
@@ -72,10 +64,12 @@ fn setup_bridge(bridge: Res<ReactBridge>) {
     apply_hud_bridge(&bridge);
 }
 
-fn tick_player(time: Res<Time>, mut stats: ResMut<PlayerStats>) {
+fn tick_player(time: Res<Time>, mut stats: ResMut<PlayerStats>, mut accumulated: Local<f32>) {
     // Slow drain so the HUD visibly updates without player input.
-    let drain = (time.delta_secs() * 4.0) as i32;
+    *accumulated += time.delta_secs() * 4.0;
+    let drain = *accumulated as i32;
     if drain > 0 {
+        *accumulated -= drain as f32;
         stats.hp = (stats.hp - drain).max(0);
     }
 }

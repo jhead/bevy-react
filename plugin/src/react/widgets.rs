@@ -3,19 +3,25 @@
 //! Host owns interaction (drag, activate, focus). React owns look via styles and
 //! receives `change` / `click` events through [`ReactEventQueue`].
 
+use bevy::a11y::AccessibilityNode;
+use bevy::input::keyboard::KeyboardInput;
 use bevy::input_focus::InputDispatchPlugin;
 use bevy::picking::hover::Hovered;
+use bevy::picking::pointer::PointerId;
 use bevy::prelude::*;
-use bevy::ui::{Checked, InteractionDisabled, Pressed};
+use bevy::ui::{Checked, InteractionDisabled, Pressed, UiGlobalTransform, UiScale};
 use bevy::ui_widgets::{
-    observe, Activate, Button as WidgetButton, Checkbox, CoreSliderDragState, Slider, SliderRange,
-    SliderStep, SliderThumb, SliderValue, UiWidgetsPlugins, ValueChange,
+    Activate, Button as WidgetButton, Checkbox, CoreSliderDragState, Slider, SliderRange,
+    SliderStep, SliderThumb, SliderValue, ValueChange, observe,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::react::event_queue::ReactEventQueue;
-use crate::react::systems::{process_react_messages, ReactNode, ReactRoot};
+use crate::react::systems::{
+    Focusable, FocusedNode, ReactNode, ReactRoot, apply_focus_requests, handle_keyboard_input,
+    process_react_messages,
+};
 
 /// Widget props parsed from the React props JSON (not style.rs).
 #[derive(Debug, Default, Deserialize)]
@@ -28,10 +34,6 @@ struct WidgetProps {
     checked: Option<bool>,
     disabled: Option<bool>,
     /// `"horizontal"` (default) or `"vertical"`.
-    ///
-    /// Bevy 0.17's headless [`Slider`] drag/keyboard math is horizontal-only
-    /// (`// TODO: vertical` upstream). Vertical still positions the thumb on the
-    /// Y axis for layout demos; pointer drag remains width-based.
     orientation: Option<String>,
 }
 
@@ -66,21 +68,165 @@ fn is_vertical_orientation(orientation: Option<&str>) -> bool {
     orientation.is_some_and(|o| o.eq_ignore_ascii_case("vertical"))
 }
 
-/// Marker storing slider orientation for thumb sync (Bevy Slider has no vertical API yet).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SliderOrientation {
-    #[default]
-    Horizontal,
-    Vertical,
+/// Bevy 0.17's Slider always handles the X axis. Vertical tracks use their
+/// own drag observer and share the range, value and change event protocol.
+#[derive(Component, Default)]
+struct VerticalSlider {
+    drag: Option<(PointerId, f32)>,
+}
+
+fn vertical_slider() -> impl Bundle {
+    let mut node = accesskit::Node::new(accesskit::Role::Slider);
+    node.set_orientation(accesskit::Orientation::Vertical);
+    (
+        VerticalSlider::default(),
+        AccessibilityNode(node),
+        Focusable,
+    )
+}
+
+fn start_vertical_drag(
+    mut event: On<Pointer<DragStart>>,
+    mut sliders: Query<(&mut VerticalSlider, &SliderValue), Without<InteractionDisabled>>,
+) {
+    if event.button == PointerButton::Primary
+        && let Ok((mut slider, value)) = sliders.get_mut(event.entity)
+    {
+        event.propagate(false);
+        slider.drag.get_or_insert((event.pointer_id, value.0));
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn drag_vertical_slider(
+    mut event: On<Pointer<Drag>>,
+    sliders: Query<
+        (
+            &VerticalSlider,
+            &SliderRange,
+            &ComputedNode,
+            &UiGlobalTransform,
+        ),
+        Without<InteractionDisabled>,
+    >,
+    thumbs: Query<&ComputedNode, With<SliderThumb>>,
+    children: Query<&Children>,
+    ui_scale: Res<UiScale>,
+    mut commands: Commands,
+) {
+    let Ok((slider, range, node, transform)) = sliders.get(event.entity) else {
+        return;
+    };
+    event.propagate(false);
+    let Some((id, start)) = slider.drag else {
+        return;
+    };
+    if id != event.pointer_id || event.button != PointerButton::Primary || range.span() <= 0.0 {
+        return;
+    }
+    let thumb_height = children
+        .iter_descendants(event.entity)
+        .find_map(|e| thumbs.get(e).ok().map(|thumb| thumb.size().y))
+        .unwrap_or_default();
+    let travel = (node.size().y - thumb_height) * node.inverse_scale_factor() * ui_scale.0;
+    let Some(inverse) = transform.try_inverse() else {
+        return;
+    };
+    if travel > 0.0 {
+        // Pointer distances grow downward. Match the fill's bottom-up axis.
+        let dy = inverse.transform_vector2(event.distance).y;
+        let value = range.clamp(start - dy * range.span() / travel);
+        commands.trigger(ValueChange {
+            source: event.entity,
+            value,
+        });
+    }
+}
+
+fn end_vertical_drag(mut event: On<Pointer<DragEnd>>, mut sliders: Query<&mut VerticalSlider>) {
+    if event.button == PointerButton::Primary
+        && let Ok(mut slider) = sliders.get_mut(event.entity)
+        && slider.drag.is_some_and(|(id, _)| id == event.pointer_id)
+    {
+        event.propagate(false);
+        slider.drag = None;
+    }
+}
+
+fn cancel_vertical_drag(event: On<Pointer<Cancel>>, mut sliders: Query<&mut VerticalSlider>) {
+    // A touch may be cancelled after moving away from the original hit target.
+    for mut slider in &mut sliders {
+        if slider.drag.is_some_and(|(id, _)| id == event.pointer_id) {
+            slider.drag = None;
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn vertical_slider_keys(
+    mut keys: MessageReader<KeyboardInput>,
+    focused: Res<FocusedNode>,
+    sliders: Query<
+        (&SliderValue, &SliderRange, &SliderStep),
+        (With<VerticalSlider>, Without<InteractionDisabled>),
+    >,
+    mut commands: Commands,
+) {
+    let target = focused
+        .entity
+        .and_then(|entity| sliders.get(entity).ok().map(|props| (entity, props)));
+    let Some((source, (value, range, step))) = target else {
+        keys.clear();
+        return;
+    };
+    let mut next = value.0;
+    for key in keys.read().filter(|key| key.state.is_pressed()) {
+        next = match key.key_code {
+            KeyCode::ArrowUp => range.clamp(next + step.0),
+            KeyCode::ArrowDown => range.clamp(next - step.0),
+            KeyCode::Home => range.start(),
+            KeyCode::End => range.end(),
+            _ => continue,
+        };
+        commands.trigger(ValueChange {
+            source,
+            value: next,
+        });
+    }
 }
 
 /// Register widget plugins required for headless controls.
 pub fn add_widget_plugins(app: &mut App) {
-    app.add_plugins((UiWidgetsPlugins, InputDispatchPlugin))
+    use bevy::ui_widgets::{
+        ButtonPlugin, CheckboxPlugin, RadioGroupPlugin, ScrollbarPlugin, SliderPlugin,
+    };
+
+    // The host may already use UiWidgetsPlugins or a subset of its plugins.
+    fn add_if_missing<P: Plugin>(app: &mut App, plugin: P) {
+        if !app.is_plugin_added::<P>() {
+            app.add_plugins(plugin);
+        }
+    }
+    add_if_missing(app, ButtonPlugin);
+    add_if_missing(app, CheckboxPlugin);
+    add_if_missing(app, RadioGroupPlugin);
+    add_if_missing(app, ScrollbarPlugin);
+    add_if_missing(app, SliderPlugin);
+    add_if_missing(app, InputDispatchPlugin);
+    app.add_observer(start_vertical_drag)
+        .add_observer(drag_vertical_slider)
+        .add_observer(end_vertical_drag)
+        .add_observer(cancel_vertical_drag)
         .add_systems(
             Update,
-            sync_slider_thumb_positions.after(process_react_messages),
+            vertical_slider_keys
+                .after(apply_focus_requests)
+                .before(handle_keyboard_input),
         );
+    app.add_systems(
+        Update,
+        sync_slider_thumb_positions.after(process_react_messages),
+    );
 }
 
 /// Attach headless [`WidgetButton`] alongside the legacy UI `Button` marker.
@@ -97,25 +243,23 @@ pub fn insert_button_widget(entity_commands: &mut EntityCommands) {
     ));
 }
 
-/// Attach headless [`Slider`] + range/value/step and forward [`ValueChange<f32>`].
+/// Attach the chosen slider axis and forward [`ValueChange<f32>`].
 pub fn insert_slider_widget(entity_commands: &mut EntityCommands, props_json: &str) {
     let props = parse_widget_props(props_json);
     let min = props.min.unwrap_or(0.0);
-    let max = props.max.unwrap_or(1.0);
-    let value = props.value.unwrap_or(min);
+    let max = props.max.unwrap_or(1.0).max(min);
+    let value = props.value.unwrap_or(min).clamp(min, max);
     let step = props.step.unwrap_or(1.0);
-    let orientation = if is_vertical_orientation(props.orientation.as_deref()) {
-        SliderOrientation::Vertical
+    if is_vertical_orientation(props.orientation.as_deref()) {
+        entity_commands.insert(vertical_slider());
     } else {
-        SliderOrientation::Horizontal
-    };
+        entity_commands.insert(Slider::default());
+    }
 
     entity_commands.insert((
-        Slider::default(),
         SliderValue(value),
         SliderRange::new(min, max),
         SliderStep(step),
-        orientation,
         Hovered::default(),
         observe(forward_slider_change),
     ));
@@ -127,7 +271,11 @@ pub fn insert_slider_widget(entity_commands: &mut EntityCommands, props_json: &s
 pub fn insert_checkbox_widget(entity_commands: &mut EntityCommands, props_json: &str) {
     let props = parse_widget_props(props_json);
 
-    entity_commands.insert((Checkbox, Hovered::default(), observe(forward_checkbox_change)));
+    entity_commands.insert((
+        Checkbox,
+        Hovered::default(),
+        observe(forward_checkbox_change),
+    ));
 
     if props.checked.unwrap_or(false) {
         entity_commands.insert(Checked);
@@ -149,51 +297,57 @@ pub fn sync_widget_props(commands: &mut Commands, entity: Entity, props_json: St
             return;
         };
 
-        if entity_mut.contains::<Slider>() {
+        let was_vertical = entity_mut.contains::<VerticalSlider>();
+        if was_vertical || entity_mut.contains::<Slider>() {
             let min = props.min.unwrap_or_else(|| {
                 entity_mut
                     .get::<SliderRange>()
                     .map(|r| r.start())
                     .unwrap_or(0.0)
             });
-            let max = props.max.unwrap_or_else(|| {
-                entity_mut
-                    .get::<SliderRange>()
-                    .map(|r| r.end())
-                    .unwrap_or(1.0)
-            });
-            let step = props.step.unwrap_or_else(|| {
-                entity_mut
-                    .get::<SliderStep>()
-                    .map(|s| s.0)
-                    .unwrap_or(1.0)
-            });
+            let max = props
+                .max
+                .unwrap_or_else(|| {
+                    entity_mut
+                        .get::<SliderRange>()
+                        .map(|r| r.end())
+                        .unwrap_or(1.0)
+                })
+                .max(min);
+            let step = props
+                .step
+                .unwrap_or_else(|| entity_mut.get::<SliderStep>().map(|s| s.0).unwrap_or(1.0));
+            let vertical = is_vertical_orientation(props.orientation.as_deref());
+            if vertical != was_vertical {
+                if vertical {
+                    entity_mut
+                        .remove::<(Slider, CoreSliderDragState)>()
+                        .insert(vertical_slider());
+                } else {
+                    entity_mut
+                        .remove::<(VerticalSlider, Focusable)>()
+                        .insert(Slider::default());
+                }
+            }
+            if props.disabled.unwrap_or(false)
+                && let Some(mut slider) = entity_mut.get_mut::<VerticalSlider>()
+            {
+                slider.drag = None;
+            }
             let dragging = entity_mut
                 .get::<CoreSliderDragState>()
-                .map(|d| d.dragging)
-                .unwrap_or(false);
-
-            let orientation = if is_vertical_orientation(props.orientation.as_deref()) {
-                SliderOrientation::Vertical
-            } else {
-                SliderOrientation::Horizontal
-            };
-
-            entity_mut.insert((
-                SliderRange::new(min, max),
-                SliderStep(step),
-                orientation,
-            ));
+                .is_some_and(|d| d.dragging)
+                || entity_mut
+                    .get::<VerticalSlider>()
+                    .is_some_and(|s| s.drag.is_some());
+            entity_mut.insert((SliderRange::new(min, max), SliderStep(step)));
 
             // Avoid stomping the live drag value with a stale controlled prop.
             if !dragging {
-                let value = props.value.unwrap_or_else(|| {
-                    entity_mut
-                        .get::<SliderValue>()
-                        .map(|v| v.0)
-                        .unwrap_or(min)
-                });
-                entity_mut.insert(SliderValue(value));
+                let value = props
+                    .value
+                    .unwrap_or_else(|| entity_mut.get::<SliderValue>().map(|v| v.0).unwrap_or(min));
+                entity_mut.insert(SliderValue(value.clamp(min, max)));
             }
 
             if props.disabled.unwrap_or(false) {
@@ -303,24 +457,22 @@ fn forward_checkbox_change(
 ///
 /// Travel is expected to be inset by thumb size on the trailing edge so percent
 /// positions match Bevy's drag math (full track minus thumb).
+#[allow(clippy::type_complexity)]
 fn sync_slider_thumb_positions(
     sliders: Query<
-        (Entity, &SliderValue, &SliderRange, Option<&SliderOrientation>),
-        (With<Slider>, With<ReactNode>),
+        (Entity, &SliderValue, &SliderRange, Has<VerticalSlider>),
+        (Or<(With<Slider>, With<VerticalSlider>)>, With<ReactNode>),
     >,
     children: Query<&Children>,
     mut thumbs: Query<&mut Node, With<SliderThumb>>,
 ) {
-    for (slider_ent, value, range, orientation) in &sliders {
+    for (slider_ent, value, range, vertical) in &sliders {
         let pct = range.thumb_position(value.0) * 100.0;
-        let vertical = orientation == Some(&SliderOrientation::Vertical);
         for child in children.iter_descendants(slider_ent) {
             if let Ok(mut thumb_node) = thumbs.get_mut(child) {
                 if vertical {
-                    // CSS-like: 0% at top → min; grow downward with value.
-                    thumb_node.top = Val::Percent(pct);
-                    thumb_node.left = Val::Auto;
-                    thumb_node.right = Val::Auto;
+                    // Preserve the author's horizontal centering.
+                    thumb_node.top = Val::Percent(100.0 - pct);
                     thumb_node.bottom = Val::Auto;
                 } else {
                     thumb_node.left = Val::Percent(pct);
@@ -329,5 +481,154 @@ fn sync_slider_thumb_positions(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::camera::NormalizedRenderTarget;
+    use bevy::picking::{backend::HitData, pointer::Location};
+
+    fn slider_fixture() -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.add_plugins(bevy::input::InputPlugin)
+            .init_resource::<FocusedNode>()
+            .init_resource::<ReactEventQueue>()
+            .init_resource::<UiScale>();
+        add_widget_plugins(&mut app);
+        let world = app.world_mut();
+        world.spawn(Window::default());
+        let root = world
+            .spawn(ReactRoot {
+                id: "controls".into(),
+            })
+            .id();
+        let track = world
+            .spawn((
+                Node::default(),
+                ComputedNode {
+                    size: Vec2::new(60.0, 220.0),
+                    inverse_scale_factor: 0.5,
+                    ..default()
+                },
+                ReactNode { node_id: 7 },
+                ChildOf(root),
+            ))
+            .id();
+        insert_slider_widget(
+            &mut world.commands().entity(track),
+            r#"{"orientation":"vertical","min":0,"max":100,"value":50,"step":5}"#,
+        );
+        let travel = world.spawn(ChildOf(track)).id();
+        let thumb = world
+            .spawn((
+                SliderThumb,
+                Node {
+                    left: Val::Px(-2.0),
+                    ..default()
+                },
+                ComputedNode {
+                    size: Vec2::splat(20.0),
+                    ..default()
+                },
+                ChildOf(travel),
+            ))
+            .id();
+        world.flush();
+        (app, track, thumb)
+    }
+
+    fn drag(world: &mut World, target: Entity, distance: Vec2) {
+        let location = Location {
+            target: NormalizedRenderTarget::None {
+                width: 800,
+                height: 600,
+            },
+            position: Vec2::ZERO,
+        };
+        let button = PointerButton::Primary;
+        let hit = HitData::new(Entity::PLACEHOLDER, 0.0, None, None);
+        world.trigger(Pointer::new(
+            PointerId::Mouse,
+            location.clone(),
+            DragStart { button, hit },
+            target,
+        ));
+        world.trigger(Pointer::new(
+            PointerId::Mouse,
+            location.clone(),
+            Drag {
+                button,
+                distance,
+                delta: distance,
+            },
+            target,
+        ));
+        world.trigger(Pointer::new(
+            PointerId::Mouse,
+            location,
+            DragEnd { button, distance },
+            target,
+        ));
+        world.flush();
+    }
+
+    #[test]
+    fn vertical_drag_uses_usable_height_and_bubbles_from_thumb() {
+        let (mut app, track, thumb) = slider_fixture();
+        // 200 physical pixels of travel at 2x scale. Ignore the horizontal distance.
+        drag(app.world_mut(), thumb, Vec2::new(500.0, -25.0));
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.get::<SliderValue>(track).unwrap().0, 75.0);
+        let layout = world.get::<Node>(thumb).unwrap();
+        assert_eq!(layout.top, Val::Percent(25.0));
+        assert_eq!(layout.left, Val::Px(-2.0));
+        let events = world.resource::<ReactEventQueue>().drain();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].root_id, "controls");
+        assert_eq!(events[0].node_id, 7);
+        assert_eq!(events[0].payload_json, r#"{"value":75.0}"#);
+
+        drag(world, track, Vec2::new(0.0, 200.0));
+        assert_eq!(world.get::<SliderValue>(track).unwrap().0, 0.0);
+        world.entity_mut(track).insert(InteractionDisabled);
+        drag(world, track, Vec2::new(0.0, -100.0));
+        assert_eq!(world.get::<SliderValue>(track).unwrap().0, 0.0);
+    }
+
+    #[test]
+    fn switching_orientation_restores_bevy_horizontal_drag() {
+        let (mut app, track, thumb) = slider_fixture();
+        let world = app.world_mut();
+        sync_widget_props(
+            &mut world.commands(),
+            track,
+            r#"{"orientation":"horizontal"}"#.into(),
+        );
+        world.flush();
+        assert!(world.get::<Slider>(track).is_some());
+        // 40 physical pixels of travel at 2x scale. Ignore the vertical distance.
+        drag(world, thumb, Vec2::new(5.0, 200.0));
+        assert_eq!(world.get::<SliderValue>(track).unwrap().0, 75.0);
+        assert_eq!(world.resource::<ReactEventQueue>().drain().len(), 1);
+    }
+
+    #[test]
+    fn vertical_keyboard_uses_the_focused_sliders_step() {
+        let (mut app, track, _) = slider_fixture();
+        let world = app.world_mut();
+        world.resource_mut::<FocusedNode>().entity = Some(track);
+        world.write_message(KeyboardInput {
+            key_code: KeyCode::ArrowUp,
+            logical_key: bevy::input::keyboard::Key::ArrowUp,
+            state: bevy::input::ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert_eq!(app.world().get::<SliderValue>(track).unwrap().0, 55.0);
     }
 }

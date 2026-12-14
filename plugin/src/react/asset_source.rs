@@ -30,9 +30,8 @@ impl AssetLoader for ReactJsModuleLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        let source = String::from_utf8(bytes).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error())
-        })?;
+        let source = String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error()))?;
         Ok(ReactJsModule { source })
     }
 
@@ -43,7 +42,7 @@ impl AssetLoader for ReactJsModuleLoader {
 
 /// Pending (or live) handle to a [`ReactJsModule`] asset for a React root.
 ///
-/// When the asset becomes ready, [`resolve_react_assets`] inserts
+/// When the asset becomes ready, `resolve_react_assets` inserts
 /// [`ReactScriptSource`] and [`ReactDirtyFlag`]. Asset modifications re-apply
 /// the source and mark the root dirty again.
 #[derive(Component, Clone, Debug)]
@@ -96,8 +95,21 @@ impl ReactAssetBundle {
 pub(crate) fn resolve_react_assets(
     mut commands: Commands,
     assets: Res<Assets<ReactJsModule>>,
+    mut failures: MessageReader<bevy::asset::AssetLoadFailedEvent<ReactJsModule>>,
     pending: Query<(Entity, &ReactAssetSource), Without<ReactScriptSource>>,
 ) {
+    for failure in failures.read() {
+        for (entity, source) in &pending {
+            if source.handle.id() == failure.id {
+                commands
+                    .entity(entity)
+                    .insert(crate::ReactMountStatus::Failed(format!(
+                        "{}: {}",
+                        failure.path, failure.error
+                    )));
+            }
+        }
+    }
     for (entity, source) in &pending {
         let Some(module) = assets.get(&source.handle) else {
             continue;

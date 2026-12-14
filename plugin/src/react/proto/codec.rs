@@ -170,9 +170,9 @@ impl BinaryOp {
                 node_id: *node_id,
                 content: content.clone(),
             },
-            ReactClientProto::DestroyNode { node_id, .. } => Self::DestroyNode {
-                node_id: *node_id,
-            },
+            ReactClientProto::DestroyNode { node_id, .. } => {
+                Self::DestroyNode { node_id: *node_id }
+            }
             ReactClientProto::ClearContainer { .. } => Self::ClearContainer,
             ReactClientProto::Complete => Self::Commit,
         })
@@ -324,6 +324,10 @@ pub fn decode_batch(bytes: &[u8]) -> Result<(String, Vec<BinaryOp>), DecodeError
 
     let table = if flags & FLAG_STRING_TABLE != 0 {
         let count = cur.read_u32()? as usize;
+        // Every inline string needs a four-byte length, even when empty.
+        if count > (bytes.len() - cur.pos) / 4 {
+            return Err(DecodeError::Truncated);
+        }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             entries.push(cur.read_inline_string()?);
@@ -338,6 +342,9 @@ pub fn decode_batch(bytes: &[u8]) -> Result<(String, Vec<BinaryOp>), DecodeError
 
     let root_id = read_string_ref(&mut cur, table.as_deref())?;
     let op_count = cur.read_u32()? as usize;
+    if op_count > bytes.len() - cur.pos {
+        return Err(DecodeError::Truncated);
+    }
     let mut ops = Vec::with_capacity(op_count);
     for _ in 0..op_count {
         ops.push(read_op(&mut cur, table.as_deref())?);
@@ -352,18 +359,15 @@ pub fn decode_batch(bytes: &[u8]) -> Result<(String, Vec<BinaryOp>), DecodeError
 ///
 /// Messages with a mismatched `root_id` are skipped. Empty input yields an empty-op frame
 /// only when `root_id` is provided explicitly via [`encode_batch`].
-pub fn encode_protos(
-    root_id: &str,
-    msgs: &[ReactClientProto],
-) -> Result<Vec<u8>, EncodeError> {
+pub fn encode_protos(root_id: &str, msgs: &[ReactClientProto]) -> Result<Vec<u8>, EncodeError> {
     let mut ops = Vec::with_capacity(msgs.len());
     for msg in msgs {
         if let Some(op) = BinaryOp::from_proto(msg) {
             // Skip messages for a different root (Complete has no root).
-            if let Some(msg_root) = proto_root_id(msg) {
-                if msg_root != root_id {
-                    continue;
-                }
+            if let Some(msg_root) = proto_root_id(msg)
+                && msg_root != root_id
+            {
+                continue;
             }
             ops.push(op);
         }
@@ -374,10 +378,7 @@ pub fn encode_protos(
 /// Decode a frame into host RPC messages (root expanded onto each op).
 pub fn decode_protos(bytes: &[u8]) -> Result<Vec<ReactClientProto>, DecodeError> {
     let (root_id, ops) = decode_batch(bytes)?;
-    Ok(ops
-        .into_iter()
-        .map(|op| op.into_proto(&root_id))
-        .collect())
+    Ok(ops.into_iter().map(|op| op.into_proto(&root_id)).collect())
 }
 
 fn proto_root_id(msg: &ReactClientProto) -> Option<&str> {
@@ -768,14 +769,8 @@ mod tests {
     #[test]
     fn round_trip_with_string_table() {
         let ops = sample_ops();
-        let bytes = encode_batch_with(
-            "root-a",
-            &ops,
-            EncodeOptions {
-                string_table: true,
-            },
-        )
-        .unwrap();
+        let bytes =
+            encode_batch_with("root-a", &ops, EncodeOptions { string_table: true }).unwrap();
         assert_eq!(&bytes[..4], b"BRRP");
         let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
         assert_eq!(flags, FLAG_STRING_TABLE);
@@ -862,6 +857,16 @@ mod tests {
         ));
         let mut bytes = encode_batch("r", &[BinaryOp::Commit]).unwrap();
         bytes.truncate(8);
+        assert_eq!(decode_batch(&bytes), Err(DecodeError::Truncated));
+    }
+
+    #[test]
+    fn rejects_impossible_counts_before_allocating() {
+        let mut bytes = encode_batch("r", &[]).unwrap();
+        bytes[13..17].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_batch(&bytes), Err(DecodeError::Truncated));
+        let mut bytes = encode_batch_string_table("r", &[]).unwrap();
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(decode_batch(&bytes), Err(DecodeError::Truncated));
     }
 

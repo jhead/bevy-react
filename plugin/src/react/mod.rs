@@ -1,39 +1,32 @@
-//! # React UI Plugin for Bevy
+//! React roots, input, state sharing and rendering.
 //!
-//! This module enables building Bevy UI using React, with bidirectional interoperability between Rust and JavaScript/TypeScript.
+//! Install [`crate::js_bevy::JsPlugin`] and [`ReactPlugin`] once per app.
+//! Each [`ReactRoot`] owns a [`ReactContext`] that maps host node IDs to Bevy
+//! entities. [`ReactBridge`] connects the UI to game systems.
 //!
-//! ## Example
+//! # Load a prebuilt module from Bevy assets
 //!
-//! ```rust
+//! Build the UI first and place the resulting module at `assets/ui/app.js`.
+//! Register this system at startup in an app with a UI camera.
+//!
+//! ```no_run
 //! use bevy::prelude::*;
-//! use bevy_react::{ReactPlugin, ReactBundle, ViteDevSource};
+//! use bevy_react::ReactAssetBundle;
 //!
-//! fn main() {
-//!     App::new()
-//!         .add_plugins(DefaultPlugins)
-//!         .add_plugins(ReactPlugin)
-//!         .add_systems(Startup, setup)
-//!         .run();
-//! }
-//!
-//! fn setup(mut commands: Commands) {
-//!     commands.spawn(Camera2d);
-//!
-//!     // Load the React app via Vite dev server with hot reloading
-//!     commands.spawn(
-//!         ViteDevSource::default()
-//!             .with_entry_point("src/main.tsx")
-//!             .into_bundle(Node {
-//!                 width: Val::Percent(50.0),
-//!                 height: Val::Percent(100.0),
-//!                 left: Val::Percent(50.0),
-//!                 top: Val::Percent(0.0),
-//!                 position_type: PositionType::Absolute,
-//!                 ..default()
-//!             }),
-//!     );
+//! fn spawn_hud(mut commands: Commands, assets: Res<AssetServer>) {
+//!     commands.spawn(ReactAssetBundle::new(
+//!         Node {
+//!             width: Val::Percent(100.0),
+//!             height: Val::Percent(100.0),
+//!             ..default()
+//!         },
+//!         &assets,
+//!         "ui/app.js",
+//!         "hud",
+//!     ));
 //! }
 //! ```
+
 pub mod plugin;
 
 mod asset_source;
@@ -49,20 +42,15 @@ mod event_queue;
 mod hmr;
 mod native_functions;
 pub mod proto;
+mod shim;
 mod style;
 mod systems;
 mod vite;
 mod widgets;
-mod shim;
 
 #[cfg(test)]
 mod message_tests;
 
-pub use plugin::{ReactDefaultFontPlugin, ReactPlugin};
-#[cfg(feature = "devtools")]
-pub use devtools::{ReactDevToolsBridge, ReactDevToolsPlugin, DEVTOOLS_WS_ADDR, DEVTOOLS_WS_PORT};
-#[cfg(feature = "egui")]
-pub use devtools::ReactNodeInspectorPlugin;
 pub use asset_source::{ReactAssetBundle, ReactAssetSource, ReactJsModule};
 pub use bridge::{
     BridgeCall, BridgeCallResult, BridgeCommandMeta, BridgeCommandSet, ReactBridge,
@@ -76,12 +64,15 @@ pub use bridge_codegen::{
     write_bridge_typescript,
 };
 pub use client::*;
-pub use components_registry::{
-    apply_react_bundles, BundleRegistry, ReactEntityMap,
-};
+pub use components_registry::{BundleRegistry, ReactEntityMap, apply_react_bundles};
+#[cfg(feature = "egui")]
+pub use devtools::ReactNodeInspectorPlugin;
+#[cfg(all(feature = "devtools", not(target_arch = "wasm32")))]
+pub use devtools::{DEVTOOLS_WS_ADDR, DEVTOOLS_WS_PORT, ReactDevToolsBridge, ReactDevToolsPlugin};
 pub use embedded::EmbeddedBundleSource;
 pub use event_queue::{FLUSH_EVENTS_SCRIPT, ReactEvent, ReactEventQueue};
-pub use native_functions::ReactJsExtension;
 pub use hmr::{ReactHmrRoot, ReactReloadFlag};
+pub use native_functions::ReactJsExtension;
+pub use plugin::{ReactDefaultFontPlugin, ReactPlugin};
 pub use systems::*;
 pub use vite::*;

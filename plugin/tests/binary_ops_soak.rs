@@ -5,11 +5,11 @@
 #![cfg(feature = "binary_ops")]
 
 use bevy::prelude::*;
+use bevy_react::react::proto::{BinaryOp, encode_batch};
 use bevy_react::{
-    process_react_messages, ReactClient, ReactContext, ReactEntityMap, ReactMessageReceiver,
-    ReactNode, ReactRoot, ReactRootMap,
+    ReactClient, ReactContext, ReactEntityMap, ReactMessageReceiver, ReactNode, ReactRoot,
+    ReactRootMap, process_react_messages,
 };
-use bevy_react::react::proto::{encode_batch, BinaryOp};
 
 const ROOT_ID: &str = "brrp-soak";
 
@@ -269,11 +269,22 @@ fn binary_then_enum_alloc_does_not_collide() {
 
     // Enum path allocates after the JS-side binary id.
     let next = client.create_node(ROOT_ID.to_string(), "bevy-node".into(), "{}".into());
-    assert!(next > 10, "enum alloc should advance past binary id, got {next}");
+    assert!(
+        next > 10,
+        "enum alloc should advance past binary id, got {next}"
+    );
     client.append_child(ROOT_ID.to_string(), 0, next);
     client.complete();
     app.update();
 
-    assert!(app.world().get::<ReactNode>(node_entity(&app, 10)).is_some());
-    assert!(app.world().get::<ReactNode>(node_entity(&app, next)).is_some());
+    assert!(
+        app.world()
+            .get::<ReactNode>(node_entity(&app, 10))
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .get::<ReactNode>(node_entity(&app, next))
+            .is_some()
+    );
 }

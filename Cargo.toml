@@ -1,0 +1,4 @@
+[workspace]
+resolver = "3"
+members = ["plugin", "examples/demo", "examples/forms", "examples/gallery", "examples/hud", "examples/menu"]
+default-members = ["plugin"]

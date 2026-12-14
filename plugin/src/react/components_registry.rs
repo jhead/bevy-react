@@ -46,7 +46,7 @@ impl ReactEntityMap {
         if entities.is_empty() {
             return;
         }
-        let bits: Vec<u64> = entities.iter().map(|e| e.to_bits()).collect();
+        let bits: std::collections::HashSet<u64> = entities.iter().map(|e| e.to_bits()).collect();
         if let Ok(mut map) = self.inner.lock() {
             map.retain(|_, b| !bits.contains(b));
         }
@@ -90,7 +90,12 @@ impl BundleRegistry {
         self.insert_entry(name, Arc::new(apply), Some(Arc::new(remove)))
     }
 
-    fn insert_entry(&self, name: impl Into<String>, apply: BundleFn, remove: Option<BundleFn>) -> &Self {
+    fn insert_entry(
+        &self,
+        name: impl Into<String>,
+        apply: BundleFn,
+        remove: Option<BundleFn>,
+    ) -> &Self {
         if let Ok(mut map) = self.entries.lock() {
             map.insert(name.into(), BundleEntry { apply, remove });
         }
@@ -154,11 +159,11 @@ pub fn apply_react_bundles(world: &mut World) {
     let mut pending: Vec<(Entity, Vec<String>, Vec<String>)> = Vec::new();
 
     {
-        let mut query = world.query::<(Entity, &ReactBundleNames, Option<&ReactAppliedBundles>)>();
+        let mut query = world.query_filtered::<(Entity, &ReactBundleNames, Option<&ReactAppliedBundles>), Changed<ReactBundleNames>>();
         for (entity, desired, applied) in query.iter(world) {
-            let current = applied.map(|a| a.0.clone()).unwrap_or_default();
+            let current = applied.map(|a| a.0.as_slice()).unwrap_or_default();
             if desired.0 != current {
-                pending.push((entity, desired.0.clone(), current));
+                pending.push((entity, desired.0.clone(), current.to_vec()));
             }
         }
     }
@@ -184,7 +189,9 @@ pub fn apply_react_bundles(world: &mut World) {
         }
 
         if world.get_entity(entity).is_ok() {
-            world.entity_mut(entity).insert(ReactAppliedBundles(desired));
+            world
+                .entity_mut(entity)
+                .insert(ReactAppliedBundles(desired));
         }
     }
 }
@@ -194,7 +201,7 @@ mod tests {
     use super::*;
     use crate::react::client::ReactClient;
     use crate::react::systems::{
-        process_react_messages, ReactContext, ReactMessageReceiver, ReactRoot, ReactRootMap,
+        ReactContext, ReactMessageReceiver, ReactRoot, ReactRootMap, process_react_messages,
     };
 
     #[derive(Component, Debug, PartialEq, Eq)]
@@ -365,10 +372,20 @@ mod tests {
             r#"{"components":["Glow"]}"#.into(),
         );
         app.update();
-        assert!(app.world().resource::<ReactEntityMap>().get(node_id).is_some());
+        assert!(
+            app.world()
+                .resource::<ReactEntityMap>()
+                .get(node_id)
+                .is_some()
+        );
 
         client.destroy_node(ROOT_ID.to_string(), node_id);
         app.update();
-        assert!(app.world().resource::<ReactEntityMap>().get(node_id).is_none());
+        assert!(
+            app.world()
+                .resource::<ReactEntityMap>()
+                .get(node_id)
+                .is_none()
+        );
     }
 }

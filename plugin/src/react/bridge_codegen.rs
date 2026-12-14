@@ -126,11 +126,7 @@ impl GeneratedBridgeTs {
         self
     }
 
-    pub fn with_barrel(
-        mut self,
-        relative: impl Into<String>,
-        reexports: &[&str],
-    ) -> Self {
+    pub fn with_barrel(mut self, relative: impl Into<String>, reexports: &[&str]) -> Self {
         let mut out = String::from(GENERATED_HEADER);
         for path in reexports {
             let module = path.trim_end_matches(".ts");

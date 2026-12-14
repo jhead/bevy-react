@@ -20,10 +20,18 @@ use crate::js::esm::FetchModuleLoader;
 
 /// Commands that can be sent to the JS engine thread.
 pub enum JsCommand {
-    LoadEsmModule { name: String, source: String },
+    LoadEsmModule {
+        name: String,
+        source: String,
+    },
     ClearEsmModuleCache,
-    Execute { source: String },
-    RegisterExtension { extension: Arc<Box<dyn JsEngineExtension>> },
+    ReloadViteModules,
+    Execute {
+        source: String,
+    },
+    RegisterExtension {
+        extension: Arc<Box<dyn JsEngineExtension>>,
+    },
     FlushEventLoop,
     Shutdown,
 }
@@ -51,99 +59,116 @@ impl JsEngine {
         let client = self.client.clone();
         let reporter = client.reporter.clone();
 
-        thread::spawn(move || {
-            let mut registered_extensions: Vec<Arc<Box<dyn JsEngineExtension>>> = Vec::new();
-            // generation 0 is the initial start; bump before each rebuild after panic
-            let mut started = false;
-
-            loop {
-                if started {
-                    reporter.bump_generation();
-                    log::warn!(
-                        "Restarting JS engine context (generation {})",
-                        reporter.generation()
-                    );
-                }
-                started = true;
-
-                let context = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (self.context_builder)()
-                })) {
-                    Ok(Ok(ctx)) => ctx,
-                    Ok(Err(e)) => {
+        thread::Builder::new()
+            .name("bevy-react-js".into())
+            .spawn(move || {
+                #[cfg(any(feature = "fetch", feature = "websocket"))]
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
                         reporter.report_message(
                             JsErrorSource::Panic,
-                            format!("Failed to build JS context: {e:?}"),
+                            format!("Could not start network runtime: {err}"),
                             None,
                         );
-                        break;
-                    }
-                    Err(panic) => {
-                        reporter.report_message(
-                            JsErrorSource::Panic,
-                            format!("JS context builder panicked: {panic:?}"),
-                            None,
-                        );
-                        // Retry build on next iteration.
-                        continue;
+                        return;
                     }
                 };
+                #[cfg(any(feature = "fetch", feature = "websocket"))]
+                let _runtime_guard = runtime.enter();
+                let mut registered_extensions: Vec<Arc<Box<dyn JsEngineExtension>>> = Vec::new();
+                // generation 0 is the initial start; bump before each rebuild after panic
+                let mut started = false;
 
-                let mut context = context;
-                for ext in &registered_extensions {
-                    if let Err(e) = ext.register(&mut context, client.clone()) {
-                        log::error!("Failed to re-register extension after restart: {e:?}");
-                    }
-                }
-
-                let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_js_loop(
-                        &mut context,
-                        &self.receiver,
-                        &client,
-                        &mut registered_extensions,
-                    )
-                }));
-
-                match exit {
-                    Ok(LoopExit::Shutdown) | Ok(LoopExit::ChannelClosed) => break,
-                    Err(panic) => {
-                        reporter.report_message(
-                            JsErrorSource::Panic,
-                            format!("JS engine panicked: {panic:?}"),
-                            None,
+                loop {
+                    if started {
+                        reporter.bump_generation();
+                        log::warn!(
+                            "Restarting JS engine context (generation {})",
+                            reporter.generation()
                         );
-                        // Rebuild context and continue serving the same channel.
-                        continue;
+                    }
+                    started = true;
+
+                    let context =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            (self.context_builder)()
+                        })) {
+                            Ok(Ok(ctx)) => ctx,
+                            Ok(Err(e)) => {
+                                reporter.report_message(
+                                    JsErrorSource::Panic,
+                                    format!("Failed to build JS context: {e:?}"),
+                                    None,
+                                );
+                                break;
+                            }
+                            Err(panic) => {
+                                reporter.report_message(
+                                    JsErrorSource::Panic,
+                                    format!("JS context builder panicked: {panic:?}"),
+                                    None,
+                                );
+                                // A persistent initialization error must not spin the CPU.
+                                break;
+                            }
+                        };
+
+                    let mut context = context;
+                    for ext in &registered_extensions {
+                        if let Err(e) = ext.register(&mut context, client.clone()) {
+                            log::error!("Failed to re-register extension after restart: {e:?}");
+                        }
+                    }
+
+                    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_js_loop(context, &self.receiver, &client, &mut registered_extensions)
+                    }));
+
+                    match exit {
+                        Ok(LoopExit::Shutdown) | Ok(LoopExit::ChannelClosed) => break,
+                        Err(panic) => {
+                            reporter.report_message(
+                                JsErrorSource::Panic,
+                                format!("JS engine panicked: {panic:?}"),
+                                None,
+                            );
+                            // Rebuild context and continue serving the same channel.
+                            continue;
+                        }
                     }
                 }
-            }
 
-            log::info!("JS engine thread stopped");
-        });
-
+                log::info!("JS engine thread stopped");
+            })
+            .map_err(|e| {
+                boa_engine::JsNativeError::error()
+                    .with_message(format!("Failed to start JS worker: {e}"))
+            })?;
         Ok(client_handle)
     }
 }
 
 /// Main loop for the JS engine thread — blocks on `recv()` between commands.
 fn run_js_loop(
-    context: &mut Context,
+    context: Context,
     receiver: &Receiver<JsCommand>,
     client: &JsEngineClient,
     registered_extensions: &mut Vec<Arc<Box<dyn JsEngineExtension>>>,
 ) -> LoopExit {
     log::info!("JS runtime initialized");
+    let mut dispatch = super::jobs::driver(context, client.clone(), |ctx, cmd| {
+        process_js_command(ctx, cmd, client, registered_extensions);
+    });
 
     loop {
         match receiver.recv() {
-            Ok(cmd) => {
-                let is_shutdown = matches!(cmd, JsCommand::Shutdown);
-                process_js_command(context, cmd, client, registered_extensions);
-                if is_shutdown {
-                    return LoopExit::Shutdown;
-                }
-            }
+            Ok(JsCommand::Shutdown) => return LoopExit::Shutdown,
+            Ok(cmd) => dispatch(cmd),
             Err(e) => {
                 log::error!("JS engine channel error: {e}");
                 return LoopExit::ChannelClosed;
@@ -160,19 +185,20 @@ fn process_js_command(
 ) {
     match cmd {
         JsCommand::Execute { source } => {
-            log::info!("Executing script ({} bytes)...", source.len());
+            log::trace!("Executing script ({} bytes)...", source.len());
             let source = Source::from_bytes(source.as_bytes());
             if let Err(e) = context.eval(source) {
                 let (message, stack) = format_js_error(&e, context);
-                client.reporter.report_message(
-                    JsErrorSource::Script,
-                    message,
-                    stack,
-                );
+                client
+                    .reporter
+                    .report_message(JsErrorSource::Script, message, stack);
             }
-            flush_event_loop(context, client);
         }
         JsCommand::LoadEsmModule { name, source } => {
+            // A failed replacement must never import a stale copy by name.
+            if let Some(loader) = context.downcast_module_loader::<FetchModuleLoader>() {
+                loader.remove(&name);
+            }
             log::info!("Loading ES module {name} ({} bytes)...", source.len());
             let source = Source::from_bytes(source.as_bytes());
             match Module::parse(source, None, context) {
@@ -192,13 +218,11 @@ fn process_js_command(
                     );
                 }
             }
-            flush_event_loop(context, client);
         }
-        JsCommand::ClearEsmModuleCache => {
+        JsCommand::ClearEsmModuleCache | JsCommand::ReloadViteModules => {
             if let Some(loader) = context.downcast_module_loader::<FetchModuleLoader>() {
-                loader.clear();
+                loader.clear(matches!(cmd, JsCommand::ReloadViteModules));
             }
-            flush_event_loop(context, client);
         }
         JsCommand::RegisterExtension { extension } => {
             if let Err(e) = extension.register(context, client.clone()) {
@@ -206,22 +230,12 @@ fn process_js_command(
             } else {
                 registered_extensions.push(extension);
             }
-            flush_event_loop(context, client);
         }
-        JsCommand::FlushEventLoop => {
-            flush_event_loop(context, client);
-        }
+        JsCommand::FlushEventLoop => client
+            .flush_pending
+            .store(false, std::sync::atomic::Ordering::Release),
         JsCommand::Shutdown => {
             log::info!("JS engine shutting down");
         }
-    }
-}
-
-fn flush_event_loop(context: &mut Context, client: &JsEngineClient) {
-    if let Err(e) = context.run_jobs() {
-        let (message, stack) = format_js_error(&e, context);
-        client
-            .reporter
-            .report_message(JsErrorSource::Job, message, stack);
     }
 }

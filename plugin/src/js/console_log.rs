@@ -4,9 +4,7 @@ use boa_engine::{Context, JsResult};
 use boa_gc::{Finalize, Trace};
 use boa_runtime::console::{ConsoleState, Logger};
 
-use crate::js::error_report::{
-    JsErrorReporter, JsErrorSource, append_vm_stack,
-};
+use crate::js::error_report::{JsErrorReporter, JsErrorSource, append_vm_stack};
 
 /// Logger that maps JS console levels onto `log::{info,warn,error,debug,trace}`.
 #[derive(Debug, Trace, Finalize)]
@@ -46,11 +44,8 @@ impl Logger for RustLogLogger {
         } else {
             log::error!("{msg:>indent$}");
         }
-        self.reporter.report_message(
-            JsErrorSource::Console,
-            msg,
-            stack,
-        );
+        self.reporter
+            .report_message(JsErrorSource::Console, msg, stack);
         Ok(())
     }
 

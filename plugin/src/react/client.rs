@@ -1,19 +1,20 @@
 use boa_gc::{Finalize, Trace, empty_trace};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 /// Global counter for node IDs (used across threads)
 static NODE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Thread-safe client for sending React RPC messages to the Bevy main thread.
 ///
-/// Uses an **unbounded** channel so `__react_commit_ops` / per-op natives never
-/// block the JS thread while Bevy is inside `execute(flush_events)` — a bounded
-/// `sync_channel` deadlocks once the buffer fills during a re-entrant commit.
+/// The receiver owns the queue. An entire BRRP commit is appended under one lock.
+/// Consumers take a snapshot each frame, so a busy producer cannot extend a frame
+/// indefinitely. No locks are held while Bevy applies the operations.
 #[derive(Clone, Debug, Finalize)]
 pub struct ReactClient {
-    tx: Sender<ReactClientProto>,
+    queue: Weak<Mutex<VecDeque<ReactClientProto>>>,
 }
 
 unsafe impl Trace for ReactClient {
@@ -31,17 +32,42 @@ pub enum ReactClientProto {
         props_json: String,
     },
     /// Create a text node
-    CreateText { root_id: String, node_id: u64, content: String },
+    CreateText {
+        root_id: String,
+        node_id: u64,
+        content: String,
+    },
     /// Append a child to a parent node
-    AppendChild { root_id: String, parent_id: u64, child_id: u64 },
+    AppendChild {
+        root_id: String,
+        parent_id: u64,
+        child_id: u64,
+    },
     /// Insert a child before another child in a parent node
-    InsertBefore { root_id: String, parent_id: u64, child_id: u64, before_id: u64 },
+    InsertBefore {
+        root_id: String,
+        parent_id: u64,
+        child_id: u64,
+        before_id: u64,
+    },
     /// Remove a child from a parent node
-    RemoveChild { root_id: String, parent_id: u64, child_id: u64 },
+    RemoveChild {
+        root_id: String,
+        parent_id: u64,
+        child_id: u64,
+    },
     /// Update node properties
-    UpdateNode { root_id: String, node_id: u64, props_json: String },
+    UpdateNode {
+        root_id: String,
+        node_id: u64,
+        props_json: String,
+    },
     /// Update text content
-    UpdateText { root_id: String, node_id: u64, content: String },
+    UpdateText {
+        root_id: String,
+        node_id: u64,
+        content: String,
+    },
     /// Destroy a node
     DestroyNode { root_id: String, node_id: u64 },
     /// Clear the container (root)
@@ -50,41 +76,69 @@ pub enum ReactClientProto {
     Complete,
 }
 
-/// Thread-safe receiver wrapper for the Bevy system
+/// Thread-safe receiver wrapper for the Bevy system.
 pub struct ReactClientReceiver {
-    rx: Arc<Mutex<Receiver<ReactClientProto>>>,
+    queue: Arc<Mutex<VecDeque<ReactClientProto>>>,
 }
 
 impl ReactClientReceiver {
-    /// Try to receive the next message without blocking
+    /// Try to receive the next message without blocking on an empty queue.
     pub fn try_recv(&self) -> Option<ReactClientProto> {
-        let rx = self.rx.lock().ok()?;
-        rx.try_recv().ok()
+        self.queue.lock().ok()?.pop_front()
+    }
+
+    /// Number of operations waiting for the next frame.
+    pub fn pending_len(&self) -> usize {
+        self.queue.lock().map_or(0, |q| q.len())
+    }
+
+    pub(crate) fn drain(&self) -> VecDeque<ReactClientProto> {
+        self.queue
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
     }
 }
 
 impl ReactClient {
-    /// Create a new ReactClient and its corresponding receiver
+    /// Create a new ReactClient and its corresponding receiver.
     pub fn new() -> (ReactClient, ReactClientReceiver) {
-        // Unbounded: JS must never block inside `execute(flush_events)` while
-        // committing binary/enum ops (bounded sync_channel deadlocks at capacity).
-        let (tx, rx) = mpsc::channel();
-
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
         (
-            ReactClient { tx },
-            ReactClientReceiver { rx: Arc::new(Mutex::new(rx)) },
+            ReactClient {
+                queue: Arc::downgrade(&queue),
+            },
+            ReactClientReceiver { queue },
         )
     }
 
-    /// Request a new unique node ID (thread-safe atomic operation)
+    /// Request a new unique node ID (thread-safe atomic operation).
     pub fn next_id(&self) -> u64 {
-        NODE_ID_COUNTER.fetch_add(1, Ordering::SeqCst) + 1
+        self.reserve_ids(1)
     }
 
-    /// Send an RPC message; log and drop if the Bevy receiver is gone.
+    /// Allocate one contiguous range for a JS renderer instance.
+    pub(crate) fn reserve_ids(&self, count: u64) -> u64 {
+        NODE_ID_COUNTER.fetch_add(count, Ordering::Relaxed) + 1
+    }
+
     fn send(&self, msg: ReactClientProto) {
-        if let Err(e) = self.tx.send(msg) {
-            log::error!("React RPC channel closed: {e}");
+        self.enqueue(std::iter::once(msg));
+    }
+
+    fn enqueue(&self, messages: impl IntoIterator<Item = ReactClientProto>) {
+        let Some(queue) = self.queue.upgrade() else {
+            log::warn!("React receiver dropped");
+            return;
+        };
+        let mut queue = queue.lock().expect("React queue poisoned");
+        let previous = queue.len();
+        queue.extend(messages);
+        // Log once on crossing the threshold. Dropping arbitrary mutations would
+        // leave React and ECS out of sync, and a blocking producer can deadlock WASM.
+        const WARN_DEPTH: usize = 16_384;
+        if previous < WARN_DEPTH && queue.len() >= WARN_DEPTH {
+            log::warn!("React backlog reached {} pending operations", queue.len());
         }
     }
 
@@ -182,7 +236,11 @@ impl ReactClient {
 
     /// Update text content
     pub fn update_text(&self, root_id: String, node_id: u64, content: String) {
-        log::debug!("ReactClient::update_text id={} content={}", node_id, content);
+        log::debug!(
+            "ReactClient::update_text id={} content={}",
+            node_id,
+            content
+        );
         self.send(ReactClientProto::UpdateText {
             root_id,
             node_id,
@@ -212,18 +270,14 @@ impl ReactClient {
     /// Used by the `binary_ops` feature path (`__react_commit_ops`). Per-op
     /// natives remain available as a dual path (force with `binaryOps: false`).
     ///
-    /// Advances [`NODE_ID_COUNTER`] past any create ids so a later enum-path
+    /// Advances `NODE_ID_COUNTER` past any create ids so a later enum-path
     /// allocation cannot collide with JS-allocated binary ids.
     pub fn commit_binary_ops(&self, bytes: &[u8]) -> Result<(), crate::react::proto::DecodeError> {
         let msgs = crate::react::proto::decode_protos(bytes)?;
-        for msg in &msgs {
-            if let Some(id) = proto_node_id(msg) {
-                bump_node_id_counter_to_at_least(id);
-            }
+        if let Some(id) = msgs.iter().filter_map(proto_node_id).max() {
+            NODE_ID_COUNTER.fetch_max(id, Ordering::Relaxed);
         }
-        for msg in msgs {
-            self.send(msg);
-        }
+        self.enqueue(msgs);
         Ok(())
     }
 }
@@ -236,17 +290,25 @@ fn proto_node_id(msg: &ReactClientProto) -> Option<u64> {
     }
 }
 
-fn bump_node_id_counter_to_at_least(id: u64) {
-    loop {
-        let cur = NODE_ID_COUNTER.load(Ordering::SeqCst);
-        if cur >= id {
-            return;
-        }
-        if NODE_ID_COUNTER
-            .compare_exchange(cur, id, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            return;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draining_takes_a_finite_snapshot() {
+        let (client, receiver) = ReactClient::new();
+        client.complete();
+        let frame = receiver.drain();
+        client.complete();
+        assert_eq!(frame.len(), 1);
+        assert_eq!(receiver.pending_len(), 1);
+        assert_eq!(receiver.try_recv(), Some(ReactClientProto::Complete));
+    }
+
+    #[test]
+    fn reserved_ids_do_not_overlap_native_ids() {
+        let (client, _receiver) = ReactClient::new();
+        let first = client.reserve_ids(128);
+        assert!(client.next_id() >= first + 128);
     }
 }

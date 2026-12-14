@@ -3,6 +3,7 @@
 **/target/
 **/*.rs.bk
 Cargo.lock
+!/Cargo.lock
 Cargo.toml.orig
 
 # IDEs and editors (common Rust/JS)

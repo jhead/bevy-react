@@ -64,7 +64,7 @@ pub(crate) fn apply_react_hmr_reloads(
     log::info!("Applying Vite HMR reload (generation {generation})");
 
     if let Some(js_client) = js_client {
-        js_client.clear_esm_module_cache();
+        js_client.reload_vite_modules();
     }
 
     for (entity, mut script) in &mut roots {

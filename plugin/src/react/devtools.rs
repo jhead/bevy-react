@@ -17,18 +17,24 @@
 //!
 //! Shows an egui panel listing the same `node_id` ↔ `Entity` mapping.
 
-#[cfg(feature = "devtools")]
+#[cfg(all(feature = "devtools", not(target_arch = "wasm32")))]
 mod ws {
-    use std::net::SocketAddr;
+    use std::net::TcpListener as StdListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
     use bevy::prelude::*;
     use futures_util::{SinkExt, StreamExt};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::broadcast;
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    use tokio::sync::{broadcast, oneshot};
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::{
+            Message,
+            handshake::server::{ErrorResponse, Request, Response},
+        },
+    };
 
     use crate::js_bevy::JsClientResource;
     use crate::react::{ReactContext, ReactRoot};
@@ -92,46 +98,73 @@ mod ws {
                 snapshot: snapshot.clone(),
             };
 
-            spawn_devtools_server(tx, snapshot);
-
-            app.insert_resource(bridge)
-                .add_systems(Update, (publish_ecs_map, request_js_tree_dump));
-
-            log::info!(
-                "[bevy-react] DevTools bridge listening on ws://{DEVTOOLS_WS_ADDR}"
-            );
+            // Signal JS only when this process owns the port. In particular,
+            // never publish a tree to an unrelated localhost listener.
+            match spawn_devtools_server(tx, snapshot) {
+                Ok(server) => {
+                    app.insert_resource(server)
+                        .insert_resource(bridge)
+                        .add_systems(Update, (publish_ecs_map, request_js_tree_dump));
+                }
+                Err(error) => log::warn!("React DevTools unavailable: {error}"),
+            }
         }
     }
 
-    fn spawn_devtools_server(tx: broadcast::Sender<String>, snapshot: SharedSnapshot) {
-        thread::Builder::new()
+    #[derive(Resource)]
+    struct DevToolsServer {
+        shutdown: Option<oneshot::Sender<()>>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for DevToolsServer {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn spawn_devtools_server(
+        tx: broadcast::Sender<String>,
+        snapshot: SharedSnapshot,
+    ) -> std::io::Result<DevToolsServer> {
+        let listener = StdListener::bind(DEVTOOLS_WS_ADDR)?;
+        listener.set_nonblocking(true)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (shutdown, stop) = oneshot::channel();
+        let worker = thread::Builder::new()
             .name("bevy-react-devtools".into())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        log::error!("[bevy-react] DevTools runtime failed: {e}");
-                        return;
-                    }
-                };
                 rt.block_on(async move {
-                    if let Err(e) = run_server(tx, snapshot).await {
-                        log::error!("[bevy-react] DevTools server error: {e}");
+                    tokio::select! {
+                        _ = stop => (),
+                        result = run_server(listener, tx, snapshot) => {
+                            if let Err(e) = result {
+                                log::error!("[bevy-react] DevTools server error: {e}");
+                            }
+                        }
                     }
                 });
-            })
-            .expect("spawn bevy-react-devtools thread");
+            })?;
+        Ok(DevToolsServer {
+            shutdown: Some(shutdown),
+            worker: Some(worker),
+        })
     }
 
     async fn run_server(
+        listener: StdListener,
         tx: broadcast::Sender<String>,
         snapshot: SharedSnapshot,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let addr: SocketAddr = DEVTOOLS_WS_ADDR.parse()?;
-        let listener = TcpListener::bind(addr).await?;
+        let listener = TcpListener::from_std(listener)?;
+        let addr = listener.local_addr()?;
         log::info!("[bevy-react] DevTools WS bound to {addr}");
 
         loop {
@@ -152,7 +185,22 @@ mod ws {
         tx: broadcast::Sender<String>,
         snapshot: SharedSnapshot,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let ws = accept_async(stream).await?;
+        // Tungstenite fixes the handshake callback's error type to an HTTP response.
+        #[allow(clippy::result_large_err)]
+        let ws = accept_hdr_async(stream, |request: &Request, response: Response| {
+            // Native tools and Boa omit Origin. Also allow the local demo.
+            if request
+                .headers()
+                .get("origin")
+                .is_some_and(|origin| origin != "http://localhost:5173")
+            {
+                let mut error = ErrorResponse::new(Some("Forbidden origin".into()));
+                *error.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                return Err(error);
+            }
+            Ok(response)
+        })
+        .await?;
         let (mut write, mut read) = ws.split();
         let mut rx = tx.subscribe();
 
@@ -165,9 +213,7 @@ mod ws {
             "supports": ["ecs_map", "tree", "fiber_tree", "rdt_event_envelopes"],
             "note": "RDT-shaped events + fiber JSON on :8098 — not full react-devtools-core / :8097. See docs/DEVTOOLS.md."
         });
-        write
-            .send(Message::Text(hello.to_string().into()))
-            .await?;
+        write.send(Message::Text(hello.to_string().into())).await?;
 
         for key in ["ecs_map", "tree", "fiber_tree", "operations"] {
             let text = match key {
@@ -211,11 +257,7 @@ mod ws {
         Ok(())
     }
 
-    fn on_client_message(
-        text: &str,
-        snapshot: &SharedSnapshot,
-        tx: &broadcast::Sender<String>,
-    ) {
+    fn on_client_message(text: &str, snapshot: &SharedSnapshot, tx: &broadcast::Sender<String>) {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             return;
         };
@@ -348,14 +390,14 @@ mod ws {
     }
 }
 
-#[cfg(feature = "devtools")]
-pub use ws::{ReactDevToolsBridge, ReactDevToolsPlugin, DEVTOOLS_WS_ADDR, DEVTOOLS_WS_PORT};
+#[cfg(all(feature = "devtools", not(target_arch = "wasm32")))]
+pub use ws::{DEVTOOLS_WS_ADDR, DEVTOOLS_WS_PORT, ReactDevToolsBridge, ReactDevToolsPlugin};
 
 /// egui panel: React `node_id` ↔ Bevy `Entity`.
 #[cfg(feature = "egui")]
 mod inspector {
     use bevy::prelude::*;
-    use bevy_egui::{egui, EguiContexts, EguiPlugin};
+    use bevy_egui::{EguiContexts, EguiPlugin, egui};
 
     use crate::react::{ReactContext, ReactRoot};
 

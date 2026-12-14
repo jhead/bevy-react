@@ -39,8 +39,22 @@ pub struct ReactRootFont(pub Handle<Font>);
 #[derive(Resource, Clone, Default, Debug)]
 pub struct ReactDefaultFont(pub Option<Handle<Font>>);
 
+/// Script startup state for a root. Watch changes to present a game-owned fallback.
+/// To retry after correcting a script, insert [`ReactDirtyFlag`] on the root.
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReactMountStatus {
+    /// Waiting for the asset, module import or render request.
+    #[default]
+    Loading,
+    /// The application accepted the render request. Layout can follow on later frames.
+    Mounted,
+    /// The script, import or root render failed. The message is for diagnostics.
+    Failed(String),
+}
+
 /// Marker component for the React UI root container
 #[derive(Component)]
+#[require(ReactMountStatus)]
 pub struct ReactRoot {
     pub id: String,
 }
@@ -59,6 +73,10 @@ impl ReactRoot {
     }
 }
 
+/// Root node and script for a React UI.
+///
+/// Use [`Self::new`] to include the flag that schedules the initial render.
+/// Despawning the root entity also unmounts the corresponding React tree.
 #[derive(Bundle)]
 pub struct ReactBundle {
     root: ReactRoot,
@@ -68,6 +86,7 @@ pub struct ReactBundle {
 }
 
 impl ReactBundle {
+    /// Create a fresh root with its own node map and schedule its first render.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(root_node: Node, source: ReactScriptSource) -> impl Bundle {
         (
@@ -82,6 +101,10 @@ impl ReactBundle {
     }
 }
 
+/// JavaScript ES module that exports the result of `createBevyApp`.
+///
+/// The runtime caches modules by name. Give unrelated modules distinct names.
+/// Use [`crate::ReactAssetBundle`] when loading a script through Bevy assets.
 #[derive(Clone, Debug, Component)]
 pub struct ReactScriptSource {
     pub module_name: String,
@@ -89,6 +112,7 @@ pub struct ReactScriptSource {
 }
 
 impl ReactScriptSource {
+    /// Use module source already available in memory.
     pub fn from_string(module_name: impl Into<String>, source: impl Into<String>) -> Self {
         Self {
             module_name: module_name.into(),
@@ -103,6 +127,11 @@ impl ReactScriptSource {
         Self::from_string(module_name, source)
     }
 
+    /// Read a UTF-8 module from a native path, using its canonical path as its name.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error if the path cannot be resolved or read.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, io::Error> {
         let abs_path = path.as_ref().canonicalize()?;
         let module_name = abs_path.to_string_lossy().into_owned();
@@ -110,7 +139,11 @@ impl ReactScriptSource {
         match fs::read_to_string(&abs_path) {
             Ok(content) => Ok(Self::from_string(module_name, content)),
             Err(e) => {
-                log::error!("Failed to load js bundle from {}: {}", abs_path.display(), e);
+                log::error!(
+                    "Failed to load js bundle from {}: {}",
+                    abs_path.display(),
+                    e
+                );
                 Err(e)
             }
         }
@@ -122,11 +155,15 @@ impl ReactScriptSource {
     /// use [`Self::auto_with`] so the release path is not constructed in debug builds.
     ///
     /// # Example
-    /// ```ignore
-    /// ReactScriptSource::auto(
-    ///     ViteDevSource::default().with_entry_point("src/main.tsx"),
-    ///     EmbeddedBundleSource::new("app", include_str!("../assets/ui/app.js")),
-    /// )
+    /// ```
+    /// use bevy_react::{EmbeddedBundleSource, ReactScriptSource, ViteDevSource};
+    ///
+    /// fn source(release_bundle: &'static str) -> ReactScriptSource {
+    ///     ReactScriptSource::auto(
+    ///         ViteDevSource::default().with_entry_point("src/main.tsx"),
+    ///         EmbeddedBundleSource::new("app", release_bundle),
+    ///     )
+    /// }
     /// ```
     pub fn auto(dev: impl Into<Self>, release: impl Into<Self>) -> Self {
         if cfg!(debug_assertions) {
@@ -149,7 +186,7 @@ impl ReactScriptSource {
 
     /// Create a script source for loading from a Vite dev server with HMR support.
     ///
-    /// Prefer [`crate::ViteDevSource`] (and [`ViteDevSource::into_bundle`]) for new code.
+    /// Prefer [`crate::ViteDevSource`] (and [`crate::ViteDevSource::into_bundle`]) for new code.
     pub fn from_vite(entry_point: impl Into<String>, vite_url: Option<&str>) -> Self {
         use crate::react::ViteDevSource;
 
@@ -161,12 +198,13 @@ impl ReactScriptSource {
     }
 }
 
+/// Maps live root IDs to the entities holding each [`ReactContext`].
 #[derive(Resource, Default, Clone, Debug)]
 pub struct ReactRootMap {
     pub roots: HashMap<String, Entity>,
 }
 
-/// Resource that maps React node IDs to Bevy Entities
+/// Per-root component that maps React node IDs to Bevy entities.
 #[derive(Component, Default)]
 pub struct ReactContext {
     /// Mapping from React node ID to Bevy Entity
@@ -175,9 +213,11 @@ pub struct ReactContext {
     pub root: Option<Entity>,
 }
 
+/// Schedules the root's script for execution on the next update.
 #[derive(Component)]
 pub struct ReactDirtyFlag;
 
+/// Incoming React mutations consumed by [`crate::process_react_messages`].
 #[derive(Resource)]
 pub struct ReactMessageReceiver(pub ReactClientReceiver);
 
@@ -199,7 +239,7 @@ pub struct FocusedNode {
 /// Host-owned interaction style state (hover / pressed / focused / checked + transitions).
 ///
 /// Stored when React style props include nested overrides or a `transition`.
-/// Applied each frame by [`crate::react::systems::apply_interaction_styles`].
+/// Applied each frame by [`crate::apply_interaction_styles`].
 #[derive(Component, Clone, Debug)]
 pub struct ReactStyleState {
     pub base: crate::react::style::StyleProps,
@@ -215,80 +255,19 @@ impl ReactStyleState {
     pub fn from_props(props: &crate::react::style::StyleProps) -> Self {
         Self {
             base: props.without_interaction_meta(),
-            hover: props
-                .hover
-                .as_ref()
-                .map(|h| h.without_interaction_meta()),
-            pressed: props
-                .pressed
-                .as_ref()
-                .map(|p| p.without_interaction_meta()),
-            focused: props
-                .focused
-                .as_ref()
-                .map(|f| f.without_interaction_meta()),
-            checked: props
-                .checked
-                .as_ref()
-                .map(|c| c.without_interaction_meta()),
+            hover: props.hover.as_ref().map(|h| h.without_interaction_meta()),
+            pressed: props.pressed.as_ref().map(|p| p.without_interaction_meta()),
+            focused: props.focused.as_ref().map(|f| f.without_interaction_meta()),
+            checked: props.checked.as_ref().map(|c| c.without_interaction_meta()),
             transition: props.transition.clone(),
             anim: StyleAnimationState::default(),
         }
     }
 }
 
-/// Runtime tracks for host-side color / opacity transitions.
+/// Interaction flags and active animation. Idle nodes skip style resolution.
 #[derive(Clone, Debug, Default)]
 pub struct StyleAnimationState {
-    pub background_color: Option<ColorAnim>,
-    pub border_color: Option<ColorAnim>,
-    pub opacity: Option<FloatAnim>,
-    pub color: Option<ColorAnim>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ColorAnim {
-    pub from: Color,
-    pub to: Color,
-    pub elapsed: f32,
-    pub duration: f32,
-}
-
-impl ColorAnim {
-    pub fn current(&self) -> Color {
-        if self.duration <= 0.0 {
-            return self.to;
-        }
-        let t = (self.elapsed / self.duration).clamp(0.0, 1.0);
-        lerp_color(self.from, self.to, t)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct FloatAnim {
-    pub from: f32,
-    pub to: f32,
-    pub elapsed: f32,
-    pub duration: f32,
-}
-
-impl FloatAnim {
-    pub fn current(&self) -> f32 {
-        if self.duration <= 0.0 {
-            return self.to;
-        }
-        let t = (self.elapsed / self.duration).clamp(0.0, 1.0);
-        self.from + (self.to - self.from) * t
-    }
-}
-
-fn lerp_color(from: Color, to: Color, t: f32) -> Color {
-    let a = from.to_srgba();
-    let b = to.to_srgba();
-    Color::srgba(
-        a.red + (b.red - a.red) * t,
-        a.green + (b.green - a.green) * t,
-        a.blue + (b.blue - a.blue) * t,
-        a.alpha + (b.alpha - a.alpha) * t,
-    )
+    pub(super) flags: (Interaction, bool, bool, bool),
+    pub(super) tween: Option<super::interaction_style::Tween>,
 }

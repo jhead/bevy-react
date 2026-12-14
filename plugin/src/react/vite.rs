@@ -1,8 +1,6 @@
 use bevy::prelude::*;
 
-use crate::react::{
-    ReactContext, ReactDirtyFlag, ReactHmrRoot, ReactRoot, ReactScriptSource,
-};
+use crate::react::{ReactContext, ReactDirtyFlag, ReactHmrRoot, ReactRoot, ReactScriptSource};
 
 /// Load a React app from a Vite dev server with HMR support.
 ///
@@ -58,12 +56,6 @@ impl ViteDevSource {
                     process.env = process.env || {{}};
                     process.env.NODE_ENV = 'development';
                 }}
-
-                import RefreshRuntime from '{dev_server_url}/@react-refresh';
-                RefreshRuntime.injectIntoGlobalHook(window);
-                window.$RefreshReg$ = () => {{}};
-                window.$RefreshSig$ = () => (type) => type;
-                window.__vite_plugin_react_preamble_installed__ = true;
 
                 // Intercept Vite HMR WebSocket messages → Bevy ReactDirtyFlag.
                 (function installViteHmrBridge() {{
@@ -135,6 +127,13 @@ impl ViteDevSource {
                     globalThis.WebSocket.CLOSING = NativeWebSocket.CLOSING;
                     globalThis.WebSocket.CLOSED = NativeWebSocket.CLOSED;
                 }})();
+
+                // Refresh may import the Vite client. Install the listener first.
+                const {{ default: RefreshRuntime }} = await import('{dev_server_url}/@react-refresh');
+                RefreshRuntime.injectIntoGlobalHook(window);
+                window.$RefreshReg$ = () => {{}};
+                window.$RefreshSig$ = () => (type) => type;
+                window.__vite_plugin_react_preamble_installed__ = true;
 
                 await import('{dev_server_url}/@vite/client');
 

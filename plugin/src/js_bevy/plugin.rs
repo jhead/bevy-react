@@ -3,11 +3,13 @@
 use bevy::prelude::*;
 use std::{ops::Deref, sync::Arc};
 
-use crate::js::{
-    JsEngineBuilder, JsEngineClient, JsEngineExtension, JsErrorRecord, JsErrorSource,
-};
-#[cfg(feature = "websocket")]
+#[cfg(all(feature = "websocket", not(target_arch = "wasm32")))]
 use crate::js::WebSocketExtension;
+use crate::js::{JsEngineBuilder, JsEngineClient, JsEngineExtension, JsErrorRecord, JsErrorSource};
+
+/// Orders script loading after extension registration has been enqueued.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JsExtensionsReady;
 
 /// Runs after the JS error reporter is synced into [`JsRuntimeError`].
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,7 +34,7 @@ impl Deref for JsClientResource {
 /// React reports, and native engine panic restarts.
 ///
 /// Updated each frame from the shared [`crate::js::JsErrorReporter`].
-/// [`JsPlugin`] shows a built-in high-z-index overlay for `last_error`
+/// In debug builds or with `error-overlay`, [`JsPlugin`] shows a built-in high-z-index overlay for `last_error`
 /// (dismiss with the button or Escape). Watch `engine_generation` to detect
 /// native JS-thread restarts (re-dirty React roots as needed).
 #[derive(Resource, Debug, Clone, Default)]
@@ -58,13 +60,16 @@ impl JsRuntimeError {
 /// - Exposes `JsClientResource` as a Bevy resource for script execution
 /// - Ticks the JS event loop each frame
 /// - Syncs [`JsRuntimeError`] from the JS error reporter
-/// - Shows an in-game error overlay for the latest JS / React failure
+/// - Shows the latest JS / React failure in debug builds or with the `error-overlay` feature
 /// - Shuts down the engine on [`AppExit`]
 ///
 /// ## Usage
 ///
-/// ```ignore
+/// ```no_run
+/// use bevy::prelude::*;
+/// use bevy_react::js_bevy::JsPlugin;
 /// App::new()
+///     .add_plugins(DefaultPlugins)
 ///     .add_plugins(JsPlugin)
 ///     .run();
 /// ```
@@ -76,7 +81,7 @@ impl Plugin for JsPlugin {
 
         let builder = JsEngineBuilder::new();
 
-        #[cfg(feature = "websocket")]
+        #[cfg(all(feature = "websocket", not(target_arch = "wasm32")))]
         let builder = builder.with_extension(WebSocketExtension {});
 
         let engine = builder.build().unwrap();
@@ -91,9 +96,10 @@ impl Plugin for JsPlugin {
                     .chain()
                     .in_set(JsRuntimeErrorSyncSet),
             )
-            .add_systems(Update, on_extension_added)
+            .add_systems(Update, on_extension_added.in_set(JsExtensionsReady))
             .add_systems(Last, shutdown_js_engine_on_exit);
 
+        #[cfg(any(debug_assertions, feature = "error-overlay"))]
         super::error_overlay::register(app);
     }
 }
@@ -104,20 +110,14 @@ fn tick_js_engine(client: Res<JsClientResource>) {
 }
 
 /// Pull the latest JS error (and engine generation) into a Bevy resource.
-fn sync_js_runtime_error(
-    client: Res<JsClientResource>,
-    mut runtime_error: ResMut<JsRuntimeError>,
-) {
+fn sync_js_runtime_error(client: Res<JsClientResource>, mut runtime_error: ResMut<JsRuntimeError>) {
     runtime_error.engine_generation = client.error_reporter().generation();
     if let Some(record) = client.error_reporter().take() {
         runtime_error.last_error = Some(record);
     }
 }
 
-fn shutdown_js_engine_on_exit(
-    mut exits: MessageReader<AppExit>,
-    client: Res<JsClientResource>,
-) {
+fn shutdown_js_engine_on_exit(mut exits: MessageReader<AppExit>, client: Res<JsClientResource>) {
     if exits.is_empty() {
         return;
     }

@@ -6,8 +6,8 @@
 
 use bevy::prelude::*;
 use bevy_react::{
-    on_react_root_removed, process_react_messages, FocusedNode, ReactClient, ReactContext,
-    ReactEntityMap, ReactMessageReceiver, ReactNode, ReactRoot, ReactRootMap,
+    FocusedNode, ReactClient, ReactContext, ReactEntityMap, ReactMessageReceiver, ReactNode,
+    ReactRoot, ReactRootMap, on_react_root_removed, process_react_messages,
 };
 
 const ROOT_ID: &str = "test-root";
@@ -144,11 +144,7 @@ fn update_node_applies_style_and_update_text_changes_content() {
 fn insert_before_reorders_siblings() {
     let (mut app, client) = setup_app();
 
-    let parent = client.create_node(
-        ROOT_ID.to_string(),
-        "bevy-node".into(),
-        "{}".into(),
-    );
+    let parent = client.create_node(ROOT_ID.to_string(), "bevy-node".into(), "{}".into());
     let a = client.create_node(
         ROOT_ID.to_string(),
         "bevy-text".into(),
@@ -182,11 +178,7 @@ fn insert_before_reorders_siblings() {
 fn destroy_node_despawns_subtree_and_clears_context() {
     let (mut app, client) = setup_app();
 
-    let parent = client.create_node(
-        ROOT_ID.to_string(),
-        "bevy-node".into(),
-        "{}".into(),
-    );
+    let parent = client.create_node(ROOT_ID.to_string(), "bevy-node".into(), "{}".into());
     let child = client.create_node(
         ROOT_ID.to_string(),
         "bevy-text".into(),
@@ -232,7 +224,10 @@ fn update_clears_background_color_component() {
     app.update();
 
     let entity = node_entity(&app, node);
-    assert!(app.world().get::<BackgroundColor>(entity).is_some());
+    assert!(
+        app.world().get::<BackgroundColor>(entity)
+            == Some(&BackgroundColor(Color::srgb(1., 0., 0.)))
+    );
 
     client.update_node(
         ROOT_ID.to_string(),
@@ -242,8 +237,8 @@ fn update_clears_background_color_component() {
     app.update();
 
     assert!(
-        app.world().get::<BackgroundColor>(entity).is_none(),
-        "BackgroundColor should be removed when prop is cleared"
+        app.world().get::<BackgroundColor>(entity) == Some(&BackgroundColor::default()),
+        "BackgroundColor should return to transparent when prop is cleared"
     );
     assert!(app.world().get_entity(entity).is_ok());
 }
@@ -252,11 +247,7 @@ fn update_clears_background_color_component() {
 fn double_destroy_is_idempotent() {
     let (mut app, client) = setup_app();
 
-    let node = client.create_node(
-        ROOT_ID.to_string(),
-        "bevy-node".into(),
-        "{}".into(),
-    );
+    let node = client.create_node(ROOT_ID.to_string(), "bevy-node".into(), "{}".into());
     client.append_child(ROOT_ID.to_string(), 0, node);
     app.update();
 
@@ -294,16 +285,8 @@ fn double_destroy_is_idempotent() {
 fn clear_container_despawns_all_mapped_nodes() {
     let (mut app, client) = setup_app();
 
-    let a = client.create_node(
-        ROOT_ID.to_string(),
-        "bevy-node".into(),
-        "{}".into(),
-    );
-    let b = client.create_node(
-        ROOT_ID.to_string(),
-        "bevy-node".into(),
-        "{}".into(),
-    );
+    let a = client.create_node(ROOT_ID.to_string(), "bevy-node".into(), "{}".into());
+    let b = client.create_node(ROOT_ID.to_string(), "bevy-node".into(), "{}".into());
     client.append_child(ROOT_ID.to_string(), 0, a);
     client.append_child(ROOT_ID.to_string(), 0, b);
     app.update();
@@ -323,7 +306,13 @@ fn clear_container_despawns_all_mapped_nodes() {
         .roots
         .get(ROOT_ID)
         .unwrap();
-    assert!(app.world().get::<ReactContext>(root).unwrap().nodes.is_empty());
+    assert!(
+        app.world()
+            .get::<ReactContext>(root)
+            .unwrap()
+            .nodes
+            .is_empty()
+    );
 }
 
 #[test]
@@ -376,6 +365,8 @@ fn despawning_react_root_clears_map_and_mapped_nodes() {
 
     app.world_mut().entity_mut(root_entity).despawn();
     app.update();
+    assert!(app.world().resource::<ReactEntityMap>().get(a).is_none());
+    assert!(app.world().resource::<ReactEntityMap>().get(b).is_none());
 
     assert!(
         app.world()
@@ -393,4 +384,32 @@ fn despawning_react_root_clears_map_and_mapped_nodes() {
         app.world().get_entity(b_e).is_err(),
         "orphaned mapped node should be despawned"
     );
+}
+
+#[test]
+fn repeated_nested_clears_restore_entity_and_lookup_counts() {
+    let (mut app, client) = setup_app();
+    let root = app.world().resource::<ReactRootMap>().roots[ROOT_ID];
+    app.update();
+    let baseline = app.world().entities().len();
+    for _ in 0..1_000 {
+        let parent = client.create_node(ROOT_ID.into(), "bevy-node".into(), "{}".into());
+        let child = client.create_text(ROOT_ID.into(), "label".into());
+        client.append_child(ROOT_ID.into(), parent, child);
+        client.append_child(ROOT_ID.into(), 0, parent);
+        app.update();
+        let entities = [
+            (parent, node_entity(&app, parent)),
+            (child, node_entity(&app, child)),
+        ];
+        client.clear_container(ROOT_ID.into());
+        app.update();
+        let world = app.world();
+        assert_eq!(world.entities().len(), baseline);
+        assert!(world.get::<ReactContext>(root).unwrap().nodes.is_empty());
+        for (id, entity) in entities {
+            assert!(world.resource::<ReactEntityMap>().get(id).is_none());
+            assert!(world.get_entity(entity).is_err());
+        }
+    }
 }

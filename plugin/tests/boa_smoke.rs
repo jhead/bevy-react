@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use bevy::prelude::*;
 use bevy_react::js::JsEngineBuilder;
 use bevy_react::{
-    process_react_messages, ReactBridge, ReactClient, ReactClientReceiver, ReactContext,
+    FLUSH_EVENTS_SCRIPT, ReactBridge, ReactClient, ReactClientReceiver, ReactContext,
     ReactEntityMap, ReactEventQueue, ReactJsExtension, ReactMessageReceiver, ReactNode,
-    ReactReloadFlag, ReactRoot, ReactRootMap, FLUSH_EVENTS_SCRIPT,
+    ReactReloadFlag, ReactRoot, ReactRootMap, process_react_messages,
 };
 use serde_json::json;
 
@@ -75,7 +75,11 @@ fn children_of(app: &App, entity: Entity) -> Vec<Entity> {
         .unwrap_or_default()
 }
 
-fn pump_until(app: &mut App, js: &bevy_react::js::JsEngineClient, mut pred: impl FnMut(&App) -> bool) {
+fn pump_until(
+    app: &mut App,
+    js: &bevy_react::js::JsEngineClient,
+    mut pred: impl FnMut(&App) -> bool,
+) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         js.flush_event_loop();

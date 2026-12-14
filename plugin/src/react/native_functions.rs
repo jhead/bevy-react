@@ -8,9 +8,11 @@ use serde_json::Value;
 use crate::{
     js::{JsEngineClient, JsEngineExtension},
     react::{
-        bridge::{register_bridge_functions, ReactBridge},
+        ReactClient,
+        bridge::{ReactBridge, register_bridge_functions},
         components_registry::ReactEntityMap,
-        event_queue::ReactEventQueue, hmr::ReactReloadFlag, ReactClient,
+        event_queue::ReactEventQueue,
+        hmr::ReactReloadFlag,
         shim::register_environment_shims,
     },
 };
@@ -23,6 +25,7 @@ pub struct ReactJsExtension {
     bridge: ReactBridge,
     reload_flag: ReactReloadFlag,
     entity_map: ReactEntityMap,
+    pub(crate) devtools: bool,
 }
 
 impl ReactJsExtension {
@@ -39,6 +42,7 @@ impl ReactJsExtension {
             bridge,
             reload_flag,
             entity_map,
+            devtools: false,
         }
     }
 }
@@ -46,7 +50,13 @@ impl ReactJsExtension {
 impl JsEngineExtension for ReactJsExtension {
     fn register(&self, context: &mut Context, _client: JsEngineClient) -> Result<(), JsError> {
         log::info!("Registering React native functions");
-        register_environment_shims(context);
+        register_environment_shims(context)?;
+        context.global_object().set(
+            JsString::from("__BEVY_REACT_DEVTOOLS"),
+            self.devtools,
+            true,
+            context,
+        )?;
         register_react_functions(
             context,
             self.client.clone(),
@@ -201,6 +211,27 @@ fn register_react_functions(
         ),
     )?;
 
+    context.register_global_callable(
+        JsString::from("__react_mount_result"),
+        3,
+        NativeFunction::from_copy_closure_with_captures(
+            |_, args, queue: &ReactEventQueue, _| {
+                if let (Some(root), Some(attempt)) = (
+                    args.first().and_then(JsValue::as_string),
+                    args.get(1).and_then(JsValue::as_number),
+                ) {
+                    let error = args
+                        .get(2)
+                        .and_then(JsValue::as_string)
+                        .map(|s| s.to_std_string_lossy());
+                    queue.report_mount(root.to_std_string_lossy(), attempt as u64, error);
+                }
+                Ok(JsValue::undefined())
+            },
+            event_queue.clone(),
+        ),
+    )?;
+
     // __react_request_reload() -> void
     // Vite HMR bridge: mark React roots dirty so Bevy re-executes the entry module.
     context.register_global_callable(
@@ -253,25 +284,45 @@ fn register_react_functions(
         JsString::from("__react_entity_id"),
         1,
         NativeFunction::from_copy_closure_with_captures(
-            move |_this: &JsValue,
-                  args: &[JsValue],
-                  map: &ReactEntityMap,
-                  _ctx: &mut Context| { entity_id_fn(args, map) },
+            move |_this: &JsValue, args: &[JsValue], map: &ReactEntityMap, _ctx: &mut Context| {
+                entity_id_fn(args, map)
+            },
             entity_map,
         ),
     )?;
 
     #[cfg(feature = "binary_ops")]
     {
+        // BRRP IDs must be unique across bundles and legacy enum RPCs.
+        context.register_global_callable(
+            JsString::from("__react_reserve_node_ids"),
+            1,
+            NativeFunction::from_copy_closure_with_captures(
+                move |_this, args, client: &ReactClient, _ctx| {
+                    let count = args
+                        .first()
+                        .and_then(JsValue::as_number)
+                        .unwrap_or_default();
+                    if !(1.0..=65536.0).contains(&count) || count.fract() != 0.0 {
+                        return Err(
+                            boa_engine::js_error!(RangeError: "Invalid node ID block size"),
+                        );
+                    }
+                    Ok(JsValue::from(client.reserve_ids(count as u64) as f64))
+                },
+                react_client.clone(),
+            ),
+        )?;
         // __react_commit_ops(bytes: Uint8Array | ArrayBuffer) -> void
         // Dual path: one BRRP frame → many ReactClientProto messages.
         context.register_global_callable(
             JsString::from("__react_commit_ops"),
             1,
             NativeFunction::from_copy_closure_with_captures(
-                move |_this: &JsValue, args: &[JsValue], client: &ReactClient, ctx: &mut Context| {
-                    commit_ops_fn(args, client, ctx)
-                },
+                move |_this: &JsValue,
+                      args: &[JsValue],
+                      client: &ReactClient,
+                      ctx: &mut Context| { commit_ops_fn(args, client, ctx) },
                 react_client.clone(),
             ),
         )?;
@@ -294,6 +345,8 @@ fn entity_id_fn(args: &[JsValue], map: &ReactEntityMap) -> JsResult<JsValue> {
         })?;
 
     match map.get(node_id) {
+        // A rounded handle could identify a different entity.
+        Some(bits) if bits > (1_u64 << 53) - 1 => Ok(JsValue::null()),
         Some(bits) => Ok(JsValue::from(bits as f64)),
         None => Ok(JsValue::null()),
     }
@@ -358,8 +411,7 @@ fn flush_events_fn(queue: &ReactEventQueue, ctx: &mut Context) -> JsResult<JsVal
     };
 
     for event in events {
-        let payload_json: Value =
-            serde_json::from_str(&event.payload_json).unwrap_or(Value::Null);
+        let payload_json: Value = serde_json::from_str(&event.payload_json).unwrap_or(Value::Null);
         let payload = JsValue::from_json(&payload_json, ctx)?;
 
         let call_args = [
@@ -602,30 +654,21 @@ fn clear_container_fn(
 
 /// __react_commit_ops(bytes: Uint8Array | ArrayBuffer)
 #[cfg(feature = "binary_ops")]
-fn commit_ops_fn(
-    args: &[JsValue],
-    client: &ReactClient,
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
+fn commit_ops_fn(args: &[JsValue], client: &ReactClient, ctx: &mut Context) -> JsResult<JsValue> {
     use boa_engine::object::builtins::{JsArrayBuffer, JsTypedArray};
 
-    let obj = args
-        .first()
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| {
-            JsError::from_opaque(JsValue::from(JsString::from(
-                "__react_commit_ops expects a Uint8Array or ArrayBuffer",
-            )))
-        })?;
+    let obj = args.first().and_then(|v| v.as_object()).ok_or_else(|| {
+        JsError::from_opaque(JsValue::from(JsString::from(
+            "__react_commit_ops expects a Uint8Array or ArrayBuffer",
+        )))
+    })?;
 
     let bytes = if let Ok(buf) = JsArrayBuffer::from_object(obj.clone()) {
-        buf.data()
-            .map(|d| d.to_vec())
-            .ok_or_else(|| {
-                JsError::from_opaque(JsValue::from(JsString::from(
-                    "__react_commit_ops: ArrayBuffer is detached",
-                )))
-            })?
+        buf.data().map(|d| d.to_vec()).ok_or_else(|| {
+            JsError::from_opaque(JsValue::from(JsString::from(
+                "__react_commit_ops: ArrayBuffer is detached",
+            )))
+        })?
     } else {
         let typed = JsTypedArray::from_object(obj).map_err(|_| {
             JsError::from_opaque(JsValue::from(JsString::from(

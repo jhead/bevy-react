@@ -5,8 +5,8 @@
 
 use bevy::prelude::*;
 
-use crate::js::JsErrorSource;
 use super::JsRuntimeError;
+use crate::js::JsErrorSource;
 
 const OVERLAY_Z: i32 = 10_000;
 
@@ -81,9 +81,7 @@ fn dismiss_js_error_overlay(
         return;
     }
 
-    let dismiss_clicked = buttons
-        .iter()
-        .any(|i| matches!(*i, Interaction::Pressed));
+    let dismiss_clicked = buttons.iter().any(|i| matches!(*i, Interaction::Pressed));
     let escape = keyboard.just_pressed(KeyCode::Escape);
 
     if !dismiss_clicked && !escape {

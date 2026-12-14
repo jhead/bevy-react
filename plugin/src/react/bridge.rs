@@ -74,14 +74,16 @@ impl BridgeCommandMeta {
 
 /// Collects command meta + handlers in one place for registration and codegen.
 ///
-/// ```ignore
-/// let commands = BridgeCommandSet::new()
-///     .command(
-///         BridgeCommandMeta::new("add_score", "addScore", "number", "{ score: number }"),
-///         |world, args| { /* … */ serde_json::json!({ "score": 0 }) },
-///     );
+/// ```
+/// use bevy_react::{BridgeCommandMeta, BridgeCommandSet, ReactBridge};
+///
+/// let bridge = ReactBridge::new();
+/// let commands = BridgeCommandSet::new().command(
+///     BridgeCommandMeta::new("echo", "echo", "string", "string"),
+///     |_world, value| value,
+/// );
 /// commands.apply(&bridge);
-/// // codegen: bundle.with_commands("commands.ts", commands.meta())
+/// assert_eq!(commands.meta()[0].name, "echo");
 /// ```
 pub struct BridgeCommandSet {
     metas: Vec<BridgeCommandMeta>,
@@ -128,7 +130,7 @@ impl Default for BridgeCommandSet {
 }
 
 /// Type-erased snapshotter for a registered resource store.
-type StoreSnapshotter = Arc<dyn Fn(&World) -> Option<Value> + Send + Sync>;
+type StoreSnapshotter = Arc<dyn Fn(&World, bool) -> Option<Value> + Send + Sync>;
 
 /// Type-erased query snapshotter (`&mut World` so closures can run queries).
 type QuerySnapshotter = Arc<dyn Fn(&mut World) -> Value + Send + Sync>;
@@ -151,6 +153,7 @@ struct ReactBridgeInner {
     state: HashMap<String, Value>,
     /// Channels changed since the last flush to JS.
     dirty: HashSet<String>,
+    flush_scheduled: bool,
     /// Query-store channels that should snapshot on the next sync.
     query_dirty: HashSet<String>,
     /// Queued `__react_call` invocations.
@@ -163,11 +166,18 @@ struct ReactBridgeInner {
     resource_stores: Vec<ResourceStoreEntry>,
     /// Query-backed stores flushed by [`sync_registered_query_stores`].
     query_stores: Vec<QueryStoreEntry>,
-    /// Monotonic id for JS→Rust calls (used when JS omits an id).
-    next_call_id: u64,
 }
 
-/// Thread-safe bridge shared between Bevy systems and Boa native functions.
+/// Shared game state and command registry installed by [`crate::ReactPlugin`].
+///
+/// Use [`Self::register_resource_store`] or [`Self::register_query_store`] for
+/// reactive data and [`Self::publish`] for individual snapshots. Each channel
+/// retains its most recent value, including for UIs that mount later. Channel
+/// and command names are shared by all roots in the runtime.
+///
+/// Register commands through [`Self::register`] or [`BridgeCommandSet`]. See the
+/// [bridge guide](https://github.com/jhead/bevy-react/blob/main/docs/BRIDGE.md)
+/// for matching TypeScript examples.
 #[derive(Clone, Default, Finalize, Resource)]
 pub struct ReactBridge {
     inner: Arc<Mutex<ReactBridgeInner>>,
@@ -185,7 +195,7 @@ impl ReactBridge {
     /// Publish (or replace) JSON state for a named channel.
     ///
     /// Dirty channels are delivered to React on the next
-    /// [`flush_react_bridge`](flush_react_bridge) tick.
+    /// [`flush_react_bridge`] tick.
     pub fn publish(&self, channel: impl Into<String>, value: impl Serialize) {
         let channel = channel.into();
         let Ok(json) = serde_json::to_value(value) else {
@@ -210,17 +220,15 @@ impl ReactBridge {
     {
         let channel = channel.into();
         let channel_key = channel.clone();
-        let bridge = self.clone();
-
-        let try_snapshot: StoreSnapshotter = Arc::new(move |world: &World| {
-            let missing = bridge.get_state(&channel_key).is_none();
-            let changed =
-                world.is_resource_changed::<T>() || world.is_resource_added::<T>();
+        // The bridge owns this closure. Capturing a bridge clone here would
+        // retain the entire bridge and every handler after the app shuts down.
+        let try_snapshot: StoreSnapshotter = Arc::new(move |world: &World, missing| {
+            let changed = world.is_resource_changed::<T>() || world.is_resource_added::<T>();
             if !changed && !missing {
                 return None;
             }
             let resource = world.get_resource::<T>()?;
-            match serde_json::to_value(resource.clone()) {
+            match serde_json::to_value(resource) {
                 Ok(value) => Some(value),
                 Err(err) => {
                     log::error!(
@@ -254,7 +262,7 @@ impl ReactBridge {
 
     /// Register a named query store.
     ///
-    /// The closure runs when the channel is dirty ([`mark_query_dirty`]) or has
+    /// The closure runs when the channel is dirty ([`Self::mark_query_dirty`]) or has
     /// never been published, then feeds the existing publish / flush path.
     /// Prefer marking dirty from a system that observes `Changed` / `Added`
     /// (and removals) rather than serializing every frame.
@@ -281,9 +289,7 @@ impl ReactBridge {
         F: Fn(&mut World) -> Value + Send + Sync + 'static,
     {
         if let Ok(mut inner) = self.inner.lock() {
-            inner
-                .query_stores
-                .retain(|entry| entry.channel != channel);
+            inner.query_stores.retain(|entry| entry.channel != channel);
             inner.query_dirty.insert(channel.clone());
             inner.query_stores.push(QueryStoreEntry {
                 channel,
@@ -295,19 +301,17 @@ impl ReactBridge {
 
     /// Mark a query store dirty so the next flush re-runs its snapshotter.
     pub fn mark_query_dirty(&self, channel: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if inner.query_stores.iter().any(|e| e.channel == channel) {
-                inner.query_dirty.insert(channel.to_string());
-            }
+        if let Ok(mut inner) = self.inner.lock()
+            && inner.query_stores.iter().any(|e| e.channel == channel)
+        {
+            inner.query_dirty.insert(channel.to_string());
         }
     }
 
     /// Remove a query store registration (does not clear channel state).
     pub fn unregister_query_store(&self, channel: &str) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner
-                .query_stores
-                .retain(|entry| entry.channel != channel);
+            inner.query_stores.retain(|entry| entry.channel != channel);
             inner.query_dirty.remove(channel);
         }
     }
@@ -316,8 +320,9 @@ impl ReactBridge {
     ///
     /// Handlers run on the Bevy main thread inside
     /// [`process_react_bridge_calls`] with exclusive [`World`] access.
-    /// The returned [`Value`] is delivered to JS and resolves the matching
-    /// `callNative` promise.
+    /// The returned [`Value`] resolves the matching `callNative` promise unless
+    /// the value is an object with only a string `error` field. That shape
+    /// rejects the promise. A caller timeout does not undo a completed command.
     ///
     /// When emitting TypeScript wrappers, prefer [`Self::register_typed`] or
     /// [`BridgeCommandSet`] so command names stay tied to [`BridgeCommandMeta`].
@@ -384,15 +389,17 @@ impl ReactBridge {
 
     pub(crate) fn enqueue_call(&self, name: String, args: Value, id: Option<u64>) {
         if let Ok(mut inner) = self.inner.lock() {
-            let id = id.unwrap_or_else(|| {
-                inner.next_call_id = inner.next_call_id.saturating_add(1);
-                inner.next_call_id
-            });
+            // The realm owns positive command IDs. Calls without an ID have
+            // no Promise to resolve and must never settle an unrelated call.
+            let id = id.unwrap_or(0);
             inner.calls.push_back(BridgeCall { id, name, args });
         }
     }
 
     pub(crate) fn enqueue_call_result(&self, id: u64, value: Value) {
+        if id == 0 {
+            return;
+        }
         if let Ok(mut inner) = self.inner.lock() {
             inner.call_results.push_back(BridgeCallResult { id, value });
         }
@@ -420,14 +427,51 @@ impl ReactBridge {
         inner.call_results.drain(..).collect()
     }
 
-    fn clone_resource_stores(&self) -> Vec<(String, StoreSnapshotter)> {
+    // Do not replay commands from a terminated JS context into a new one.
+    pub(crate) fn reset_context(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.calls.clear();
+            inner.call_results.clear();
+            inner.flush_scheduled = false;
+        }
+    }
+
+    // A dispatcher can arrive after the initial frame (asset load, hot
+    // reload or JS restart). Take a consistent snapshot under the lock,
+    // releasing it before calling any JS that can re-enter the bridge.
+    fn take_snapshots(&self) -> HashMap<String, Value> {
+        let Ok(mut inner) = self.inner.lock() else {
+            return HashMap::new();
+        };
+        inner.dirty.clear();
+        inner.state.clone()
+    }
+
+    fn schedule_flush(&self) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if inner.flush_scheduled || (inner.dirty.is_empty() && inner.call_results.is_empty()) {
+            return false;
+        }
+        inner.flush_scheduled = true;
+        true
+    }
+
+    fn clone_resource_stores(&self) -> Vec<(String, StoreSnapshotter, bool)> {
         let Ok(inner) = self.inner.lock() else {
             return Vec::new();
         };
         inner
             .resource_stores
             .iter()
-            .map(|entry| (entry.channel.clone(), Arc::clone(&entry.try_snapshot)))
+            .map(|entry| {
+                (
+                    entry.channel.clone(),
+                    Arc::clone(&entry.try_snapshot),
+                    !inner.state.contains_key(&entry.channel),
+                )
+            })
             .collect()
     }
 
@@ -474,6 +518,9 @@ impl ReactBridge {
         let Ok(mut inner) = self.inner.lock() else {
             return (Vec::new(), HashMap::new());
         };
+        if inner.calls.is_empty() {
+            return (Vec::new(), HashMap::new());
+        }
         let calls = inner.calls.drain(..).collect();
         let handlers = inner.handlers.clone();
         (calls, handlers)
@@ -497,9 +544,9 @@ pub fn sync_registered_resource_stores(world: &mut World) {
         return;
     }
 
-    for (channel, try_snapshot) in stores {
-        if let Some(value) = try_snapshot(world) {
-            bridge.publish(channel, value);
+    for (channel, try_snapshot, missing) in stores {
+        if let Some(value) = try_snapshot(world, missing) {
+            bridge.publish_if_changed(channel, value);
         }
     }
 }
@@ -542,10 +589,7 @@ pub fn process_react_bridge_calls(world: &mut World) {
                 bridge.enqueue_call_result(call.id, result);
             }
             None => {
-                log::warn!(
-                    "ReactBridge: no handler registered for '{}'",
-                    call.name
-                );
+                log::warn!("ReactBridge: no handler registered for '{}'", call.name);
                 bridge.enqueue_call_result(
                     call.id,
                     serde_json::json!({
@@ -569,7 +613,7 @@ pub fn flush_react_bridge(world: &mut World) {
         return;
     };
 
-    if !bridge.has_pending_state() && !bridge.has_pending_call_results() {
+    if !bridge.schedule_flush() {
         return;
     }
 
@@ -585,10 +629,11 @@ pub fn register_bridge_functions(
     context.register_global_callable(
         JsString::from("__react_register_bridge_dispatcher"),
         1,
-        NativeFunction::from_copy_closure(
-            move |_this: &JsValue, args: &[JsValue], ctx: &mut Context| {
-                register_bridge_dispatcher_fn(args, ctx)
+        NativeFunction::from_copy_closure_with_captures(
+            move |_this: &JsValue, args: &[JsValue], bridge: &ReactBridge, ctx: &mut Context| {
+                register_bridge_dispatcher_fn(args, bridge, ctx)
             },
+            bridge.clone(),
         ),
     )?;
 
@@ -608,10 +653,9 @@ pub fn register_bridge_functions(
         JsString::from("__react_flush_bridge"),
         0,
         NativeFunction::from_copy_closure_with_captures(
-            move |_this: &JsValue,
-                  _args: &[JsValue],
-                  bridge: &ReactBridge,
-                  ctx: &mut Context| { flush_bridge_fn(bridge, ctx) },
+            move |_this: &JsValue, _args: &[JsValue], bridge: &ReactBridge, ctx: &mut Context| {
+                flush_bridge_fn(bridge, ctx)
+            },
             bridge.clone(),
         ),
     )?;
@@ -632,7 +676,11 @@ pub fn register_bridge_functions(
     Ok(())
 }
 
-fn register_bridge_dispatcher_fn(args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn register_bridge_dispatcher_fn(
+    args: &[JsValue],
+    bridge: &ReactBridge,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
     let callback = args.first().cloned().unwrap_or(JsValue::undefined());
     if !callback.is_callable() {
         return Err(JsError::from_opaque(JsValue::from(JsString::from(
@@ -647,6 +695,7 @@ fn register_bridge_dispatcher_fn(args: &[JsValue], ctx: &mut Context) -> JsResul
         true,
         ctx,
     )?;
+    deliver_state(bridge.take_snapshots(), ctx)?;
     log::debug!("Registered React bridge dispatcher callback");
     Ok(JsValue::undefined())
 }
@@ -671,43 +720,41 @@ fn register_bridge_call_resolver_fn(args: &[JsValue], ctx: &mut Context) -> JsRe
 }
 
 fn flush_bridge_fn(bridge: &ReactBridge, ctx: &mut Context) -> JsResult<JsValue> {
-    let updates = bridge.drain_state_updates();
-    let call_results = bridge.drain_call_results();
-
-    if !updates.is_empty() {
-        let global = ctx.global_object();
-        let dispatcher = global.get(JsString::from("__react_bridge_dispatcher"), ctx)?;
-        let Some(callable) = dispatcher.as_callable() else {
-            log::warn!(
-                "__react_flush_bridge: no dispatcher registered ({} updates dropped)",
-                updates.len()
-            );
-            // Still attempt to deliver call results below.
-            deliver_call_results(&call_results, ctx)?;
-            return Ok(JsValue::undefined());
-        };
-
-        for (channel, value) in updates {
-            let payload = JsValue::from_json(&value, ctx)?;
-            let call_args = [
-                JsValue::from(JsString::from(channel.as_str())),
-                payload,
-            ];
-
-            if let Err(err) = callable.call(&JsValue::undefined(), &call_args, ctx) {
-                log::error!("Failed to dispatch bridge state for '{channel}': {err:?}");
-            }
-        }
+    if let Ok(mut inner) = bridge.inner.lock() {
+        inner.flush_scheduled = false;
     }
-
-    deliver_call_results(&call_results, ctx)?;
+    let updates = bridge.drain_state_updates();
+    if !updates.is_empty() {
+        deliver_state(updates, ctx)?;
+    }
+    deliver_call_results(&bridge.drain_call_results(), ctx)?;
     Ok(JsValue::undefined())
 }
 
-fn deliver_call_results(
-    call_results: &[BridgeCallResult],
+fn deliver_state(
+    updates: impl IntoIterator<Item = (String, Value)>,
     ctx: &mut Context,
-) -> JsResult<JsValue> {
+) -> JsResult<()> {
+    let dispatcher = ctx
+        .global_object()
+        .get(JsString::from("__react_bridge_dispatcher"), ctx)?;
+    let Some(callable) = dispatcher.as_callable() else {
+        // The backing snapshots remain available for dispatcher registration.
+        return Ok(());
+    };
+    for (channel, value) in updates {
+        let args = [
+            JsValue::from(JsString::from(channel.as_str())),
+            JsValue::from_json(&value, ctx)?,
+        ];
+        if let Err(err) = callable.call(&JsValue::undefined(), &args, ctx) {
+            log::error!("Failed to dispatch bridge state for '{channel}': {err:?}");
+        }
+    }
+    Ok(())
+}
+
+fn deliver_call_results(call_results: &[BridgeCallResult], ctx: &mut Context) -> JsResult<JsValue> {
     if call_results.is_empty() {
         return Ok(JsValue::undefined());
     }
@@ -726,10 +773,7 @@ fn deliver_call_results(
         let payload = JsValue::from_json(&result.value, ctx)?;
         let call_args = [JsValue::from(result.id), payload];
         if let Err(err) = callable.call(&JsValue::undefined(), &call_args, ctx) {
-            log::error!(
-                "Failed to resolve bridge call {}: {err:?}",
-                result.id
-            );
+            log::error!("Failed to resolve bridge call {}: {err:?}", result.id);
         }
     }
 
@@ -754,10 +798,11 @@ fn call_fn(args: &[JsValue], bridge: &ReactBridge) -> JsResult<JsValue> {
         .unwrap_or_else(|| "null".to_string());
 
     let call_id = args.get(2).and_then(|v| {
-        if let Some(n) = v.as_number() {
-            if n.is_finite() && n >= 0.0 {
-                return Some(n as u64);
-            }
+        if let Some(n) = v.as_number()
+            && n.is_finite()
+            && n >= 0.0
+        {
+            return Some(n as u64);
         }
         v.as_string()
             .and_then(|s| s.to_std_string_escaped().parse::<u64>().ok())
@@ -772,6 +817,49 @@ fn call_fn(args: &[JsValue], bridge: &ReactBridge) -> JsResult<JsValue> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn late_dispatchers_replay_the_last_snapshot_once() {
+        let bridge = ReactBridge::new();
+        let mut context = Context::default();
+        register_bridge_functions(&mut context, bridge.clone()).unwrap();
+        bridge.publish("hud", json!({ "hp": 42 }));
+        let result = context
+            .eval(boa_engine::Source::from_bytes(
+                r#"
+            __react_flush_bridge();
+            let seen = 0;
+            const receive = (name, value) => {
+                if (name === "hud") seen += value.hp;
+            };
+            __react_register_bridge_dispatcher(receive);
+            __react_flush_bridge();
+            seen
+        "#,
+            ))
+            .unwrap();
+        assert_eq!(result.as_number(), Some(42.0));
+        bridge.publish("hud", json!({ "hp": 10 }));
+        let result = context
+            .eval(boa_engine::Source::from_bytes(
+                r#"
+            __react_register_bridge_dispatcher(receive);
+            __react_flush_bridge();
+            seen
+        "#,
+            ))
+            .unwrap();
+        assert_eq!(result.as_number(), Some(52.0));
+    }
+
+    #[test]
+    fn registered_resource_stores_do_not_retain_the_bridge() {
+        let bridge = ReactBridge::new();
+        let weak = Arc::downgrade(&bridge.inner);
+        bridge.register_resource_store::<PlayerStats>("hud");
+        drop(bridge);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn publish_marks_channel_dirty_and_drains() {
@@ -868,6 +956,21 @@ mod tests {
     }
 
     #[test]
+    fn fire_and_forget_calls_cannot_resolve_a_pending_command() {
+        let mut app = App::new();
+        let bridge = ReactBridge::new();
+        app.insert_resource(bridge.clone());
+        bridge.register("echo", |_, args| args);
+        bridge.enqueue_call("echo".into(), json!("ignored"), None);
+        bridge.enqueue_call("echo".into(), json!("answer"), Some(1));
+        process_react_bridge_calls(app.world_mut());
+        let results = bridge.drain_call_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, 1);
+        assert_eq!(results[0].value, json!("answer"));
+    }
+
+    #[test]
     fn missing_handler_still_enqueues_error_result() {
         let mut app = App::new();
         app.init_resource::<ReactBridge>();
@@ -928,10 +1031,7 @@ mod tests {
         app.world_mut()
             .resource::<ReactBridge>()
             .register_query_store("enemies", |world| {
-                let count = world
-                    .get_resource::<EnemyCount>()
-                    .map(|c| c.0)
-                    .unwrap_or(0);
+                let count = world.get_resource::<EnemyCount>().map(|c| c.0).unwrap_or(0);
                 json!({ "count": count })
             });
 
@@ -965,10 +1065,7 @@ mod tests {
         app.world_mut()
             .resource::<ReactBridge>()
             .register_query_store_each_frame("enemies_live", |world| {
-                let count = world
-                    .get_resource::<EnemyCount>()
-                    .map(|c| c.0)
-                    .unwrap_or(0);
+                let count = world.get_resource::<EnemyCount>().map(|c| c.0).unwrap_or(0);
                 json!({ "count": count })
             });
         app.update();

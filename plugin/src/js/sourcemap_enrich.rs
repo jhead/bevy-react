@@ -48,11 +48,7 @@ pub fn enrich_stack_with_sourcemaps(stack: Option<String>) -> Option<String> {
         }
     }
 
-    if changed {
-        Some(out)
-    } else {
-        Some(stack)
-    }
+    if changed { Some(out) } else { Some(stack) }
 }
 
 fn try_map_frame_line(line: &str) -> Option<String> {
@@ -77,12 +73,18 @@ fn try_map_frame_line(line: &str) -> Option<String> {
 /// Parse `…(url:line:col)…` or `…url:line:col…` from a stack line.
 fn parse_frame_location(line: &str) -> Option<(&str, &str, u32, u32, &str)> {
     // Prefer parenthesized V8 / Boa style: at foo (http://…:10:5)
-    if let Some(open) = line.rfind('(') {
-        if let Some(close) = line[open + 1..].find(')') {
-            let inner = &line[open + 1..open + 1 + close];
-            if let Some((url, line_1, col_1)) = split_url_line_col(inner) {
-                return Some((&line[..=open], url, line_1, col_1, &line[open + 1 + close..]));
-            }
+    if let Some(open) = line.rfind('(')
+        && let Some(close) = line[open + 1..].find(')')
+    {
+        let inner = &line[open + 1..open + 1 + close];
+        if let Some((url, line_1, col_1)) = split_url_line_col(inner) {
+            return Some((
+                &line[..=open],
+                url,
+                line_1,
+                col_1,
+                &line[open + 1 + close..],
+            ));
         }
     }
 
@@ -98,12 +100,7 @@ fn parse_frame_location(line: &str) -> Option<(&str, &str, u32, u32, &str)> {
 fn find_url_start(line: &str) -> Option<usize> {
     // Prefer well-formed schemes; also accept Path-collapsed `http:/host`.
     [
-        "https://",
-        "http://",
-        "file://",
-        "https:/",
-        "http:/",
-        "file:/",
+        "https://", "http://", "file://", "https:/", "http:/", "file:/",
     ]
     .into_iter()
     .filter_map(|scheme| line.find(scheme))
@@ -164,10 +161,10 @@ fn load_sourcemap_cached(url: &str) -> Option<CachedMap> {
 
 fn load_sourcemap_uncached(url: &str) -> Option<SourceMap> {
     // 1) Fetch the script and honour sourceMappingURL when present.
-    if let Some(map_bytes) = load_map_via_source_comment(url) {
-        if let Ok(sm) = SourceMap::from_reader(Cursor::new(&map_bytes)) {
-            return Some(sm);
-        }
+    if let Some(map_bytes) = load_map_via_source_comment(url)
+        && let Ok(sm) = SourceMap::from_reader(Cursor::new(&map_bytes))
+    {
+        return Some(sm);
     }
 
     // 2) Conventional adjacent `.map`.
@@ -187,7 +184,7 @@ fn parse_source_mapping_url(source: &str) -> Option<String> {
     let mut found = None;
     for line in source.lines().rev() {
         let trimmed = line.trim();
-        let value = trimmed
+        let Some(value) = trimmed
             .strip_prefix("//# sourceMappingURL=")
             .or_else(|| trimmed.strip_prefix("//@ sourceMappingURL="))
             .or_else(|| {
@@ -196,7 +193,10 @@ fn parse_source_mapping_url(source: &str) -> Option<String> {
                     .strip_prefix("/*# sourceMappingURL=")
                     .and_then(|s| s.strip_suffix("*/"))
                     .map(str::trim)
-            })?;
+            })
+        else {
+            continue;
+        };
         let value = value.trim();
         if !value.is_empty() {
             found = Some(value.to_string());
@@ -253,10 +253,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if bytes.is_empty() {
         return Some(Vec::new());
     }
@@ -291,12 +288,13 @@ fn percent_decode(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -319,7 +317,7 @@ fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
     }
 
     #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
-    if url.starts_with("http://") || url.starts_with("https://") {
+    if cfg!(debug_assertions) && (url.starts_with("http://") || url.starts_with("https://")) {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(2))
             .build()
@@ -372,10 +370,7 @@ mod tests {
         assert_eq!(url, "http:/localhost:5173/src/App.tsx");
         assert_eq!(line_1, 12);
         assert_eq!(col_1, 3);
-        assert_eq!(
-            canonicalize_url(url),
-            "http://localhost:5173/src/App.tsx"
-        );
+        assert_eq!(canonicalize_url(url), "http://localhost:5173/src/App.tsx");
     }
 
     #[test]
@@ -398,10 +393,8 @@ mod tests {
     #[test]
     fn decode_data_url_base64() {
         // {"version":3} base64
-        let raw = decode_data_url(
-            "application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozfQ==",
-        )
-        .unwrap();
+        let raw =
+            decode_data_url("application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozfQ==").unwrap();
         assert_eq!(String::from_utf8(raw).unwrap(), "{\"version\":3}");
     }
 
@@ -414,10 +407,7 @@ mod tests {
 
     #[test]
     fn enrich_file_map_rewrites_frame() {
-        let dir = std::env::temp_dir().join(format!(
-            "bevy-react-sourcemap-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("bevy-react-sourcemap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let js_path = dir.join("bundle.js");

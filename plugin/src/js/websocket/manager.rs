@@ -1,394 +1,261 @@
-//! WebSocket Implementation for Boa JS Engine
-//!
-//! Provides a WebSocket shim that delegates to Rust's tokio-tungstenite.
-//! This enables Vite HMR and other WebSocket-dependent features.
-//!
-//! Events are pushed from Rust to JS via JsEngineClient::execute(),
-//! similar to how input events are dispatched.
+//! Native text WebSockets. Each socket runs as one task on the JS engine's
+//! network runtime. Only the context owns the registry and its task handles.
 
-use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::net::TcpStream;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::task::AbortHandle;
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
+use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use crate::js::JsEngineClient;
 
-/// WebSocket ready states (matching browser API)
-pub const WS_CONNECTING: u32 = 0;
-pub const WS_OPEN: u32 = 1;
-pub const WS_CLOSING: u32 = 2;
-pub const WS_CLOSED: u32 = 3;
+const CONNECTING: u32 = 0;
+const OPEN: u32 = 1;
+const CLOSING: u32 = 2;
+const CLOSED: u32 = 3;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A handle to send messages to a WebSocket connection
-#[derive(Clone)]
-struct WebSocketHandle {
-    sender: mpsc::UnboundedSender<String>,
-    ready_state: Arc<AtomicU32>,
+// Events queued before a context rebuild must never target a new instance.
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+struct Connection {
+    sender: mpsc::Sender<Message>,
+    task: AbortHandle,
+    state: u32,
 }
 
-/// Manages all WebSocket connections
-pub struct WebSocketManager {
+type Connections = Mutex<HashMap<u32, Connection>>;
+
+pub(super) struct WebSocketManager {
     client: JsEngineClient,
-    connections: Mutex<HashMap<u32, WebSocketHandle>>,
-    next_id: AtomicU32,
+    connections: Arc<Connections>,
+}
+
+impl Drop for WebSocketManager {
+    fn drop(&mut self) {
+        // Also cancel pending DNS, handshakes and blocked writes.
+        let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, socket) in connections.drain() {
+            socket.task.abort();
+        }
+    }
 }
 
 impl WebSocketManager {
-    pub fn new(client: JsEngineClient) -> Self {
+    pub(super) fn new(client: JsEngineClient) -> Self {
         Self {
             client,
-            connections: Mutex::new(HashMap::new()),
-            next_id: AtomicU32::new(1),
+            connections: Arc::default(),
         }
     }
 
-    /// Push an event to JS by executing code
-    fn dispatch_event(client: &JsEngineClient, id: u32, event_type: &str, data: &str) {
-        log::info!("[WebSocket {}] Dispatching {} event to JS", id, event_type);
-        let script = format!("__ws_dispatch_event({}, '{}', {});", id, event_type, data);
-        log::debug!(
-            "[WebSocket {}] Executing: {}",
+    pub(super) fn connect(&self, url: String, protocols: String) -> Result<u32, String> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| "WebSocket requires an active Tokio runtime")?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel(128);
+        let socket = Socket {
             id,
-            &script[..script.len().min(200)]
-        );
-        client.execute(script);
-    }
-
-    /// Connect to a WebSocket URL, returns the connection ID immediately
-    pub fn connect(&self, url: String) -> u32 {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let ready_state = Arc::new(AtomicU32::new(WS_CONNECTING));
-
-        let handle = WebSocketHandle {
-            sender: tx,
-            ready_state: ready_state.clone(),
+            client: self.client.clone(),
+            connections: Arc::downgrade(&self.connections),
         };
 
-        // Store the handle
-        {
-            let Ok(mut connections) = self.connections.lock() else {
-                log::error!("[WebSocket] connections mutex poisoned during connect");
-                return 0;
-            };
-            connections.insert(id, handle);
-        }
-
-        let url_clone = url.clone();
-        let ready_state_clone = ready_state.clone();
-        
-        let client = self.client.clone();
-
-        // Spawn on a separate thread with its own tokio runtime (native only)
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(2)
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    log::error!("[WebSocket {}] Failed to create runtime: {e}", id);
-                    ready_state_clone.store(WS_CLOSED, Ordering::SeqCst);
-                    return;
-                }
-            };
-
-            rt.block_on(async move {
-                log::info!("[WebSocket {}] Connecting to {}", id, url_clone);
-
-                // Parse URL to get host and port
-                let url = match url::Url::parse(&url_clone) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        log::error!("[WebSocket {}] Invalid URL: {}", id, e);
-                        ready_state_clone.store(WS_CLOSED, Ordering::SeqCst);
-                        WebSocketManager::dispatch_event(
-                            &client,
-                            id,
-                            "error",
-                            &format!(
-                                "{{ \"message\": \"Invalid URL: {}\" }}",
-                                escape_json_string(&e.to_string())
-                            ),
-                        );
-                        WebSocketManager::dispatch_event(
-                            &client,
-                            id,
-                            "close",
-                            "{ \"code\": 1006, \"reason\": \"Invalid URL\" }",
-                        );
-                        return;
-                    }
-                };
-
-                let host = url.host_str().unwrap_or("localhost");
-                let port = url
-                    .port()
-                    .unwrap_or(if url.scheme() == "wss" { 443 } else { 80 });
-                let addr = format!("{}:{}", host, port);
-
-                log::info!("[WebSocket {}] Connecting TCP to {}", id, addr);
-
-                // Establish TCP connection
-                let tcp_stream = match TcpStream::connect(&addr).await {
-                    Ok(stream) => {
-                        log::info!("[WebSocket {}] TCP connected", id);
-                        stream
-                    }
-                    Err(e) => {
-                        log::error!("[WebSocket {}] TCP connection failed: {}", id, e);
-                        ready_state_clone.store(WS_CLOSED, Ordering::SeqCst);
-                        WebSocketManager::dispatch_event(
-                            &client,
-                            id,
-                            "error",
-                            &format!(
-                                "{{ \"message\": \"TCP connection failed: {}\" }}",
-                                escape_json_string(&e.to_string())
-                            ),
-                        );
-                        WebSocketManager::dispatch_event(
-                            &client,
-                            id,
-                            "close",
-                            "{ \"code\": 1006, \"reason\": \"Connection failed\" }",
-                        );
-                        return;
-                    }
-                };
-
-                // Build WebSocket request
-                let mut request = match url_clone.as_str().into_client_request() {
-                    Ok(req) => req,
-                    Err(e) => {
-                        log::error!("[WebSocket {}] Failed to create request: {}", id, e);
-                        ready_state_clone.store(WS_CLOSED, Ordering::SeqCst);
-                        WebSocketManager::dispatch_event(&client,
-                            id,
-                            "error",
-                            &format!(
-                                "{{ \"message\": \"Invalid request: {}\" }}",
-                                escape_json_string(&e.to_string())
-                            ),
-                        );
-                        WebSocketManager::dispatch_event(
-                            &client,
-                            id,
-                            "close",
-                            "{ \"code\": 1006, \"reason\": \"Invalid request\" }",
-                        );
-                        return;
-                    }
-                };
-
-                // Add Origin header for browser-like behavior
-                if let Ok(value) = "http://localhost:5173".parse() {
-                    request.headers_mut().insert("Origin", value);
-                }
-
-                // Add Sec-WebSocket-Protocol header which Vite HMR expects
-                if let Ok(value) = "vite-hmr".parse() {
-                    request
-                        .headers_mut()
-                        .insert("Sec-WebSocket-Protocol", value);
-                }
-
-                log::info!("[WebSocket {}] Performing WebSocket handshake", id);
-
-                // Perform WebSocket handshake
-                let ws_stream = match tokio_tungstenite::client_async(request, tcp_stream).await {
-                    Ok((stream, response)) => {
-                        log::info!(
-                            "[WebSocket {}] Connected successfully (status: {})",
-                            id,
-                            response.status()
-                        );
-                        stream
-                    }
-                    Err(e) => {
-                        log::error!("[WebSocket {}] Handshake failed: {}", id, e);
-                        ready_state_clone.store(WS_CLOSED, Ordering::SeqCst);
-                        WebSocketManager::dispatch_event(
-                            &client,
-                            id,
-                            "error",
-                            &format!(
-                                "{{ \"message\": \"Handshake failed: {}\" }}",
-                                escape_json_string(&e.to_string())
-                            ),
-                        );
-                        WebSocketManager::dispatch_event(
-                            &client,
-                            id,
-                            "close",
-                            "{ \"code\": 1006, \"reason\": \"Handshake failed\" }",
-                        );
-                        return;
-                    }
-                };
-
-                // Connection succeeded - update state and dispatch open event
-                ready_state_clone.store(WS_OPEN, Ordering::SeqCst);
-                WebSocketManager::dispatch_event(&client, id, "open", "{}");
-
-                let (mut write, mut read) = ws_stream.split();
-
-                // Spawn task to forward outgoing messages
-                let ready_state_for_send = ready_state_clone.clone();
-                let send_task = tokio::spawn(async move {
-                    while let Some(msg) = rx.recv().await {
-                        if ready_state_for_send.load(Ordering::SeqCst) != WS_OPEN {
-                            break;
-                        }
-                        if let Err(e) = write.send(Message::Text(msg.into())).await {
-                            log::error!("[WebSocket {}] Send error: {}", id, e);
-                            break;
-                        }
-                    }
-                });
-
-                // Read incoming messages and dispatch to JS
-                while let Some(msg_result) = read.next().await {
-                    match msg_result {
-                        Ok(Message::Text(text)) => {
-                            log::debug!(
-                                "[WebSocket {}] Received: {}",
-                                id,
-                                &text[..text.len().min(100)]
-                            );
-                            WebSocketManager::dispatch_event(
-                                &client,
-                                id,
-                                "message",
-                                &format!("{{ \"data\": \"{}\" }}", escape_json_string(&text)),
-                            );
-                        }
-                        Ok(Message::Binary(data)) => {
-                            log::debug!(
-                                "[WebSocket {}] Received binary ({} bytes)",
-                                id,
-                                data.len()
-                            );
-                            // Skip binary for now
-                        }
-                        Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
-                            // Handled by tungstenite
-                        }
-                        Ok(Message::Close(frame)) => {
-                            let (code, reason) = frame
-                                .map(|f| (f.code.into(), f.reason.to_string()))
-                                .unwrap_or((1000, String::new()));
-                            log::info!("[WebSocket {}] Received close: {} {}", id, code, reason);
-                            ready_state_clone.store(WS_CLOSED, Ordering::SeqCst);
-                            WebSocketManager::dispatch_event(
-                                &client,
-                                id,
-                                "close",
-                                &format!(
-                                    "{{ \"code\": {}, \"reason\": \"{}\" }}",
-                                    code,
-                                    escape_json_string(&reason)
-                                ),
-                            );
-                            break;
-                        }
-                        Ok(Message::Frame(_)) => {}
-                        Err(e) => {
-                            log::error!("[WebSocket {}] Read error: {}", id, e);
-                            ready_state_clone.store(WS_CLOSED, Ordering::SeqCst);
-                            WebSocketManager::dispatch_event(
-                                &client,
-                                id,
-                                "error",
-                                &format!(
-                                    "{{ \"message\": \"{}\" }}",
-                                    escape_json_string(&e.to_string())
-                                ),
-                            );
-                            WebSocketManager::dispatch_event(
-                                &client,
-                                id,
-                                "close",
-                                "{ \"code\": 1006, \"reason\": \"Connection error\" }",
-                            );
-                            break;
-                        }
-                    }
-                }
-
-                send_task.abort();
-                log::info!("[WebSocket {}] Connection ended", id);
-            });
+        // Hold the lock through insertion, even an immediate failure must
+        // remove its own entry before sending the terminal event.
+        let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let task = runtime.spawn(async move {
+            let result = socket.run(url, protocols, receiver).await;
+            socket.finish(result);
         });
-        #[cfg(not(target_arch = "wasm32"))]
-
-        id
+        connections.insert(
+            id,
+            Connection {
+                sender,
+                task: task.abort_handle(),
+                state: CONNECTING,
+            },
+        );
+        Ok(id)
     }
 
-    /// Send a message on a WebSocket connection
-    pub fn send(&self, id: u32, data: String) -> Result<(), String> {
-        let Ok(connections) = self.connections.lock() else {
-            return Err("WebSocket connections mutex poisoned".to_string());
-        };
-        if let Some(handle) = connections.get(&id) {
-            if handle.ready_state.load(Ordering::SeqCst) != WS_OPEN {
-                return Err("WebSocket is not open".to_string());
-            }
-            handle
-                .sender
-                .send(data)
-                .map_err(|e| format!("Failed to send: {}", e))
-        } else {
-            Err("WebSocket not found".to_string())
-        }
-    }
-
-    /// Close a WebSocket connection
-    pub fn close(&self, id: u32, _code: u16, _reason: String) {
-        let Ok(mut connections) = self.connections.lock() else {
-            log::error!("[WebSocket] connections mutex poisoned during close");
-            return;
-        };
-        if let Some(handle) = connections.remove(&id) {
-            handle.ready_state.store(WS_CLOSING, Ordering::SeqCst);
-            log::info!("[WebSocket {}] Closing", id);
-        }
-    }
-
-    /// Get the ready state of a connection
-    pub fn ready_state(&self, id: u32) -> u32 {
-        let Ok(connections) = self.connections.lock() else {
-            log::error!("[WebSocket] connections mutex poisoned during ready_state");
-            return WS_CLOSED;
-        };
-        connections
+    pub(super) fn send(&self, id: u32, data: String) -> Result<(), &'static str> {
+        let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let connection = connections
             .get(&id)
-            .map(|h| h.ready_state.load(Ordering::SeqCst))
-            .unwrap_or(WS_CLOSED)
+            .filter(|c| c.state == OPEN)
+            .ok_or("WebSocket is not open")?;
+        // Reserve the final slot for close(), even under backpressure.
+        if connection.sender.capacity() <= 1 {
+            return Err("WebSocket send queue is full");
+        }
+        connection
+            .sender
+            .try_send(Message::Text(data.into()))
+            .map_err(|_| "WebSocket is not open")
+    }
+
+    pub(super) fn close(&self, id: u32, code: u32, reason: String) -> Result<(), &'static str> {
+        if code != 1000 && !(3000..=4999).contains(&code) {
+            return Err("Invalid WebSocket close code");
+        }
+        if reason.len() > 123 {
+            return Err("WebSocket close reason exceeds 123 UTF-8 bytes");
+        }
+        let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(socket) = connections.get_mut(&id)
+            && socket.state != CLOSING
+        {
+            socket.state = CLOSING;
+            let _ = socket.sender.try_send(Message::Close(Some(CloseFrame {
+                code: (code as u16).into(),
+                reason: reason.into(),
+            })));
+        }
+        Ok(())
+    }
+
+    pub(super) fn ready_state(&self, id: u32) -> u32 {
+        let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        connections.get(&id).map_or(CLOSED, |c| c.state)
     }
 }
 
-/// Escape a string for JSON
-fn escape_json_string(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            c if c.is_control() => {
-                result.push_str(&format!("\\u{:04x}", c as u32));
+fn request(url: &str, protocols: &str) -> Result<Request, String> {
+    let url = url::Url::parse(url).map_err(|e| e.to_string())?;
+    if url.scheme() != "ws" || url.fragment().is_some() {
+        return Err("Expected a ws:// URL without a fragment".into());
+    }
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| e.to_string())?;
+    if !protocols.is_empty() {
+        let value = protocols
+            .parse()
+            .map_err(|_| "Invalid WebSocket protocols")?;
+        request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, value);
+    }
+    Ok(request)
+}
+
+struct Socket {
+    id: u32,
+    client: JsEngineClient,
+    connections: Weak<Connections>,
+}
+
+impl Socket {
+    fn dispatch(&self, event: &str, data: Value) {
+        // Never interpolate raw peer data into JS or log the payload.
+        self.client.execute(format!(
+            "__ws_dispatch_event({}, \"{}\", {});",
+            self.id, event, data
+        ));
+    }
+
+    fn mark_open(&self) -> bool {
+        let Some(connections) = self.connections.upgrade() else {
+            return false;
+        };
+        let mut connections = connections.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(socket) = connections.get_mut(&self.id)
+            && socket.state == CONNECTING
+        {
+            socket.state = OPEN;
+            return true;
+        }
+        false
+    }
+
+    fn finish(&self, result: Result<Option<CloseFrame>, String>) {
+        let Some(connections) = self.connections.upgrade() else {
+            return;
+        };
+        if connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id)
+            .is_none()
+        {
+            return;
+        }
+        let (code, reason, clean) = match result {
+            Ok(Some(frame)) => (u16::from(frame.code), frame.reason.to_string(), true),
+            Ok(None) => (1005, String::new(), true),
+            Err(message) => {
+                self.dispatch("error", json!({ "message": message }));
+                (1006, String::new(), false)
             }
-            c => result.push(c),
+        };
+        self.dispatch(
+            "close",
+            json!({ "code": code, "reason": reason, "wasClean": clean }),
+        );
+    }
+
+    async fn run(
+        &self,
+        url: String,
+        protocols: String,
+        mut outgoing: mpsc::Receiver<Message>,
+    ) -> Result<Option<CloseFrame>, String> {
+        let request = request(&url, &protocols)?;
+        let (mut stream, response) = tokio::select! {
+            _ = outgoing.recv() => return Err("Closed while connecting".into()),
+            result = timeout(IO_TIMEOUT, tokio_tungstenite::connect_async(request)) => {
+                result.map_err(|_| "WebSocket handshake timed out")?.map_err(|e| e.to_string())?
+            }
+        };
+        if !self.mark_open() {
+            return Err("Closed while connecting".into());
+        }
+        let protocol = response
+            .headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        self.dispatch("open", json!({ "protocol": protocol }));
+
+        loop {
+            tokio::select! {
+                message = outgoing.recv() => {
+                    let message = message.ok_or("WebSocket manager dropped")?;
+                    let closing = message.is_close();
+                    timeout(IO_TIMEOUT, stream.send(message)).await
+                        .map_err(|_| "WebSocket write timed out")?.map_err(|e| e.to_string())?;
+                    if closing {
+                        return timeout(Duration::from_secs(2), async {
+                            while let Some(result) = stream.next().await {
+                                if let Message::Close(frame) = result.map_err(|e| e.to_string())? {
+                                    return Ok(frame);
+                                }
+                            }
+                            Err("No WebSocket close response".into())
+                        }).await.map_err(|_| "WebSocket close timed out")?;
+                    }
+                }
+                incoming = stream.next() => {
+                    match incoming.ok_or("Unexpected WebSocket EOF")?.map_err(|e| e.to_string())? {
+                        Message::Text(text) => self.dispatch("message", json!({ "data": text.as_str() })),
+                        Message::Close(frame) => {
+                            // Tungstenite queues the reply when reading the peer's close frame.
+                            timeout(IO_TIMEOUT, stream.flush()).await
+                                .map_err(|_| "WebSocket close timed out")?.map_err(|e| e.to_string())?;
+                            return Ok(frame);
+                        }
+                        Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+                    }
+                }
+            }
         }
     }
-    result
 }

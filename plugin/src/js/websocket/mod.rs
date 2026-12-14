@@ -6,7 +6,10 @@
 //! Events are pushed from Rust to JS via JsEngineClient::execute(),
 //! similar to how input events are dispatched.
 
-mod manager;
 mod extension;
+mod manager;
 
 pub use extension::WebSocketExtension;
+
+#[cfg(test)]
+mod tests;

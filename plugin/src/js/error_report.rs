@@ -56,12 +56,7 @@ impl JsErrorReporter {
             | JsErrorSource::Job
             | JsErrorSource::React => {
                 if let Some(ref stack) = record.stack {
-                    log::error!(
-                        "JS {:?}: {}\n{}",
-                        record.source,
-                        record.message,
-                        stack
-                    );
+                    log::error!("JS {:?}: {}\n{}", record.source, record.message, stack);
                 } else {
                     log::error!("JS {:?}: {}", record.source, record.message);
                 }
@@ -118,9 +113,10 @@ pub fn register_report_error(
         JsString::from("__react_report_error"),
         2,
         NativeFunction::from_copy_closure_with_captures(
-            move |_this: &JsValue, args: &[JsValue], reporter: &JsErrorReporter, ctx: &mut Context| {
-                report_error_fn(args, reporter, ctx)
-            },
+            move |_this: &JsValue,
+                  args: &[JsValue],
+                  reporter: &JsErrorReporter,
+                  ctx: &mut Context| { report_error_fn(args, reporter, ctx) },
             reporter,
         ),
     )?;
@@ -145,10 +141,7 @@ fn report_error_fn(
         if v.is_undefined() || v.is_null() {
             return None;
         }
-        let s = v
-            .to_string(context)
-            .ok()?
-            .to_std_string_lossy();
+        let s = v.to_string(context).ok()?.to_std_string_lossy();
         if s.is_empty() { None } else { Some(s) }
     });
 
@@ -204,10 +197,7 @@ pub fn format_js_value(value: &JsValue, context: &mut Context) -> (String, Optio
 /// Uses [`boa_engine::vm::CallFrame::position`] so Vite module URLs can be
 /// source-mapped by [`crate::js::sourcemap_enrich`].
 pub fn append_vm_stack(stack: Option<String>, context: &Context) -> Option<String> {
-    let frames: Vec<String> = context
-        .stack_trace()
-        .map(|frame| format_call_frame(frame))
-        .collect();
+    let frames: Vec<String> = context.stack_trace().map(format_call_frame).collect();
     if frames.is_empty() {
         return stack;
     }

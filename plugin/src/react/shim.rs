@@ -4,7 +4,7 @@ use boa_engine::{Context, Source};
 ///
 /// Timers (`setTimeout` / `setInterval`) come from `boa_runtime::TimeoutExtension`
 /// and are drained by the job executor — do not reimplement them here.
-pub(crate) fn register_environment_shims(context: &mut Context) {
+pub(crate) fn register_environment_shims(context: &mut Context) -> boa_engine::JsResult<()> {
     let shims = r#"
 (function() {
     // 1. Global Object & Window
@@ -27,7 +27,41 @@ pub(crate) fn register_environment_shims(context: &mut Context) {
     // 3. Process Environment (needed for React production/development mode checks)
     globalThis.process = {
         env: {
-            NODE_ENV: 'development' 
+            NODE_ENV: '__NODE_ENV__'
+        }
+    };
+
+    // Remember the actual module instance that rendered each root. Importing
+    // by name on teardown can return a different instance after reloads.
+    const applications = new Map();
+    const pending = new Map();
+    globalThis.__react_unmount_root = function(rootId) {
+        pending.delete(rootId);
+        const app = applications.get(rootId);
+        applications.delete(rootId);
+        if (app && typeof app.unmount === 'function') app.unmount(rootId);
+    };
+    globalThis.__react_mount_root = async function(rootId, modulePromise, ticket) {
+        pending.set(rootId, ticket);
+        try {
+            const mod = await modulePromise;
+            // The root was removed or its source changed during the import.
+            if (pending.get(rootId) !== ticket) return;
+            if (!mod.default || typeof mod.default.render !== 'function') {
+                throw new Error('Expected a default export from createBevyApp');
+            }
+            globalThis.__react_unmount_root(rootId);
+            applications.set(rootId, mod.default);
+            let failed = false;
+            mod.default.render(rootId, (message) => {
+                failed = true;
+                __react_mount_result(rootId, ticket, String(message));
+            });
+            if (!failed) __react_mount_result(rootId, ticket);
+        } catch (err) {
+            if (pending.get(rootId) === ticket) pending.delete(rootId);
+            __react_mount_result(rootId, ticket, String(err));
+            console.error('Failed to mount React root ' + rootId + ': ' + String(err), err?.stack);
         }
     };
 
@@ -122,7 +156,12 @@ pub(crate) fn register_environment_shims(context: &mut Context) {
 })();
     "#;
 
-    if let Err(e) = context.eval(Source::from_bytes(shims.as_bytes())) {
-        log::error!("Failed to set up environment shims: {:?}", e);
-    }
+    let env = if cfg!(debug_assertions) {
+        "development"
+    } else {
+        "production"
+    };
+    let shims = shims.replace("__NODE_ENV__", env);
+    context.eval(Source::from_bytes(shims.as_bytes()))?;
+    Ok(())
 }

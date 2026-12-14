@@ -1,12 +1,13 @@
 use bevy::prelude::*;
 use bevy::sprite::{BorderRect, TextureSlicer};
-use bevy::text::{Justify, LineBreak, LineHeight, TextLayout};
+use bevy::text::{Justify, LineBreak, LineHeight};
 use bevy::ui::widget::{NodeImageMode, TextShadow};
 use bevy::ui::{
     AlignContent, AlignItems, AlignSelf, BackgroundGradient, BorderColor, BorderRadius, BoxShadow,
     ColorStop, Display, FlexDirection, FlexWrap, Gradient, GridAutoFlow, GridPlacement, GridTrack,
-    JustifyContent, JustifyItems, JustifySelf, LinearGradient, Overflow, OverflowAxis,
-    OverflowClipMargin, PositionType, RepeatedGridTrack, ShadowStyle, Val,
+    GridTrackRepetition, JustifyContent, JustifyItems, JustifySelf, LinearGradient,
+    MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, OverflowAxis, OverflowClipMargin,
+    PositionType, RepeatedGridTrack, ShadowStyle, Val,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -44,7 +45,6 @@ impl<'de> Deserialize<'de> for CssValue {
 #[derive(Debug, Clone, Default)]
 pub struct CssScalar(pub String);
 
-
 impl<'de> Deserialize<'de> for CssScalar {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -79,17 +79,62 @@ pub struct NodeProps {
 /// (`{ backgroundColor: 100 }` with values in milliseconds).
 #[derive(Debug, Clone, Default)]
 pub struct StyleTransitions {
+    timing: HashMap<String, Timing>,
     pub durations: HashMap<String, f32>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct Timing {
+    easing: Easing,
+    delay: f32,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum Easing {
+    #[default]
+    Linear,
+    In,
+    Out,
+    InOut,
+}
+
 impl StyleTransitions {
+    /// Normalized progress. Delays and durations use seconds on the Rust side.
+    pub fn progress(&self, prop: &str, elapsed: f32) -> f32 {
+        let Some(duration) = self.duration_secs(prop) else {
+            return 1.0;
+        };
+        let timing_key = if self.durations.contains_key(prop) {
+            prop
+        } else {
+            "all"
+        };
+        let timing = self.timing.get(timing_key).copied().unwrap_or_default();
+        if elapsed < timing.delay {
+            return 0.0;
+        }
+        if duration <= 0.0 {
+            return 1.0;
+        }
+        let t = ((elapsed - timing.delay) / duration).clamp(0., 1.);
+        match timing.easing {
+            Easing::Linear => t,
+            Easing::In => t * t,
+            Easing::Out => t * (2. - t),
+            Easing::InOut => t * t * (3. - 2. * t),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.durations.is_empty()
     }
 
     /// Duration in seconds for a camelCase prop, or `None` if unset.
     pub fn duration_secs(&self, prop: &str) -> Option<f32> {
-        self.durations.get(prop).copied()
+        self.durations
+            .get(prop)
+            .or_else(|| self.durations.get("all"))
+            .copied()
     }
 }
 
@@ -114,7 +159,10 @@ pub fn parse_transition_value(value: &Value) -> StyleTransitions {
                     durations.insert(key.clone(), secs);
                 }
             }
-            StyleTransitions { durations }
+            StyleTransitions {
+                durations,
+                ..default()
+            }
         }
         Value::Null => StyleTransitions::default(),
         other => {
@@ -134,25 +182,28 @@ fn transition_entry_to_secs(value: &Value) -> Option<f32> {
 
 /// Parse `"backgroundColor 100ms, opacity 200ms"` or `"all 100ms"`.
 pub fn parse_transition_string(value: &str) -> StyleTransitions {
-    let mut durations = HashMap::new();
+    let mut transitions = StyleTransitions::default();
     for part in value.split(',') {
-        let tokens: Vec<&str> = part.split_whitespace().collect();
-        match tokens.as_slice() {
-            [prop, dur] => {
-                durations.insert((*prop).to_string(), parse_duration_to_secs(dur));
-            }
-            [prop] => {
-                // Bare prop name with no duration — treat as instant
-                durations.insert((*prop).to_string(), 0.0);
-            }
-            _ => {
-                if !part.trim().is_empty() {
-                    log::warn!("Invalid transition segment '{}'", part.trim());
-                }
+        let mut tokens = part.split_whitespace();
+        let Some(prop) = tokens.next() else {
+            continue;
+        };
+        let duration = tokens.next().map(parse_duration_to_secs).unwrap_or(0.);
+        let mut timing = Timing::default();
+        for token in tokens {
+            match token {
+                "linear" => timing.easing = Easing::Linear,
+                "ease-in" => timing.easing = Easing::In,
+                "ease-out" => timing.easing = Easing::Out,
+                "ease" | "ease-in-out" => timing.easing = Easing::InOut,
+                delay if delay.ends_with('s') => timing.delay = parse_duration_to_secs(delay),
+                other => log::warn!("Unsupported transition modifier '{other}'"),
             }
         }
+        transitions.durations.insert(prop.into(), duration);
+        transitions.timing.insert(prop.into(), timing);
     }
-    StyleTransitions { durations }
+    transitions
 }
 
 fn parse_duration_to_secs(value: &str) -> f32 {
@@ -250,6 +301,12 @@ pub struct StyleProps {
     pub overflow_y: Option<String>,
     pub overflow_clip_margin: Option<String>,
 
+    // Transform around the center of the laid-out node.
+    pub scale: Option<f32>,
+    pub rotate: Option<CssScalar>,
+    pub translate_x: Option<CssValue>,
+    pub translate_y: Option<CssValue>,
+
     // Z-Index
     pub z_index: Option<i32>,
 
@@ -282,7 +339,7 @@ pub struct StyleProps {
     // Image
     pub object_fit: Option<String>,
     /// Nine-slice border in px: `"16"` or `"top right bottom left"` / CSS 1–4 values.
-    pub image_slice: Option<String>,
+    pub image_slice: Option<CssValue>,
     pub tint: Option<String>,
     pub tint_color: Option<String>,
 
@@ -408,8 +465,12 @@ pub fn merge_style_props(base: &StyleProps, overlay: &StyleProps) -> StyleProps 
         border_bottom: overlay.border_bottom.or(base.border_bottom),
         border_left: overlay.border_left.or(base.border_left),
         border_radius: overlay.border_radius.or(base.border_radius),
-        border_top_left_radius: overlay.border_top_left_radius.or(base.border_top_left_radius),
-        border_top_right_radius: overlay.border_top_right_radius.or(base.border_top_right_radius),
+        border_top_left_radius: overlay
+            .border_top_left_radius
+            .or(base.border_top_left_radius),
+        border_top_right_radius: overlay
+            .border_top_right_radius
+            .or(base.border_top_right_radius),
         border_bottom_right_radius: overlay
             .border_bottom_right_radius
             .or(base.border_bottom_right_radius),
@@ -424,6 +485,10 @@ pub fn merge_style_props(base: &StyleProps, overlay: &StyleProps) -> StyleProps 
         overflow_x: overlay.overflow_x.or(base.overflow_x),
         overflow_y: overlay.overflow_y.or(base.overflow_y),
         overflow_clip_margin: overlay.overflow_clip_margin.or(base.overflow_clip_margin),
+        scale: overlay.scale.or(base.scale),
+        rotate: overlay.rotate.or(base.rotate),
+        translate_x: overlay.translate_x.or(base.translate_x),
+        translate_y: overlay.translate_y.or(base.translate_y),
         z_index: overlay.z_index.or(base.z_index),
         background_color: overlay.background_color.or(base.background_color),
         border_color: overlay.border_color.or(base.border_color),
@@ -460,6 +525,7 @@ pub fn merge_style_props(base: &StyleProps, overlay: &StyleProps) -> StyleProps 
 ///
 /// Order (later wins): base → checked → focused → hover → pressed.
 /// `is_hovered` covers Bevy [`Interaction`] hover/press **or** picking [`Hovered`].
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_interaction_style(
     base: &StyleProps,
     hover: Option<&StyleProps>,
@@ -472,29 +538,17 @@ pub fn resolve_interaction_style(
     is_hovered: bool,
 ) -> StyleProps {
     let mut resolved = base.without_interaction_meta();
-    if is_checked {
-        if let Some(c) = checked {
-            resolved = merge_style_props(&resolved, c);
-        }
-    }
-    if is_focused {
-        if let Some(f) = focused {
-            resolved = merge_style_props(&resolved, f);
-        }
-    }
-    let hovered = is_hovered
-        || matches!(
-            interaction,
-            Interaction::Hovered | Interaction::Pressed
-        );
-    if hovered {
-        if let Some(h) = hover {
-            resolved = merge_style_props(&resolved, h);
-        }
-    }
-    if interaction == Interaction::Pressed {
-        if let Some(p) = pressed {
-            resolved = merge_style_props(&resolved, p);
+    for (active, style) in [
+        (is_checked, checked),
+        (is_focused, focused),
+        (
+            is_hovered || matches!(interaction, Interaction::Hovered | Interaction::Pressed),
+            hover,
+        ),
+        (interaction == Interaction::Pressed, pressed),
+    ] {
+        if active && let Some(overrides) = style {
+            resolved = merge_style_props(&resolved, overrides);
         }
     }
     resolved
@@ -522,24 +576,36 @@ pub fn parse_val(value: &str) -> Val {
     }
 
     if let Some(px) = value.strip_suffix("px")
-        && let Ok(n) = px.trim().parse::<f32>() {
-            return Val::Px(n);
-        }
+        && let Ok(n) = px.trim().parse::<f32>()
+    {
+        return Val::Px(n);
+    }
 
     if let Some(pct) = value.strip_suffix("%")
-        && let Ok(n) = pct.trim().parse::<f32>() {
-            return Val::Percent(n);
-        }
+        && let Ok(n) = pct.trim().parse::<f32>()
+    {
+        return Val::Percent(n);
+    }
 
     if let Some(vw) = value.strip_suffix("vw")
-        && let Ok(n) = vw.trim().parse::<f32>() {
-            return Val::Vw(n);
-        }
+        && let Ok(n) = vw.trim().parse::<f32>()
+    {
+        return Val::Vw(n);
+    }
 
     if let Some(vh) = value.strip_suffix("vh")
-        && let Ok(n) = vh.trim().parse::<f32>() {
-            return Val::Vh(n);
+        && let Ok(n) = vh.trim().parse::<f32>()
+    {
+        return Val::Vh(n);
+    }
+
+    for (unit, ctor) in [("vmin", Val::VMin as fn(f32) -> Val), ("vmax", Val::VMax)] {
+        if let Some(value) = value.strip_suffix(unit)
+            && let Ok(n) = value.trim().parse::<f32>()
+        {
+            return ctor(n);
         }
+    }
 
     // Try parsing as plain number (treat as px)
     if let Ok(n) = value.parse::<f32>() {
@@ -601,12 +667,9 @@ pub fn parse_border_radius_shorthand(value: &str) -> BorderRadius {
             parse_val(br),
             parse_val(tr_bl),
         ),
-        [tl, tr, br, bl] => BorderRadius::new(
-            parse_val(tl),
-            parse_val(tr),
-            parse_val(br),
-            parse_val(bl),
-        ),
+        [tl, tr, br, bl] => {
+            BorderRadius::new(parse_val(tl), parse_val(tr), parse_val(br), parse_val(bl))
+        }
         _ => {
             log::warn!(
                 "Invalid border-radius shorthand '{}', using first token",
@@ -663,25 +726,30 @@ pub fn style_to_border_color(props: &StyleProps) -> Option<BorderColor> {
 
     let mut color = BorderColor::DEFAULT;
     if let Some(ref c) = props.border_color
-        && let Some(parsed) = parse_color(c) {
-            color = BorderColor::all(parsed);
-        }
+        && let Some(parsed) = parse_color(c)
+    {
+        color = BorderColor::all(parsed);
+    }
     if let Some(ref c) = props.border_top_color
-        && let Some(parsed) = parse_color(c) {
-            color.top = parsed;
-        }
+        && let Some(parsed) = parse_color(c)
+    {
+        color.top = parsed;
+    }
     if let Some(ref c) = props.border_right_color
-        && let Some(parsed) = parse_color(c) {
-            color.right = parsed;
-        }
+        && let Some(parsed) = parse_color(c)
+    {
+        color.right = parsed;
+    }
     if let Some(ref c) = props.border_bottom_color
-        && let Some(parsed) = parse_color(c) {
-            color.bottom = parsed;
-        }
+        && let Some(parsed) = parse_color(c)
+    {
+        color.bottom = parsed;
+    }
     if let Some(ref c) = props.border_left_color
-        && let Some(parsed) = parse_color(c) {
-            color.left = parsed;
-        }
+        && let Some(parsed) = parse_color(c)
+    {
+        color.left = parsed;
+    }
     Some(color)
 }
 
@@ -689,7 +757,11 @@ pub fn style_to_border_color(props: &StyleProps) -> Option<BorderColor> {
 pub fn parse_opacity(value: &str) -> Option<f32> {
     let value = value.trim();
     if let Some(pct) = value.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(|n| (n / 100.0).clamp(0.0, 1.0));
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|n| (n / 100.0).clamp(0.0, 1.0));
     }
     value.parse::<f32>().ok().map(|n| n.clamp(0.0, 1.0))
 }
@@ -717,7 +789,7 @@ fn parse_box_shadow_layer(layer: &str) -> Option<ShadowStyle> {
         return None;
     }
 
-    let tokens: Vec<&str> = layer.split_whitespace().collect();
+    let tokens = css_tokens(layer);
     let mut lengths: Vec<Val> = Vec::new();
     let mut color = Color::srgba(0.0, 0.0, 0.0, 0.5);
 
@@ -760,11 +832,7 @@ pub fn parse_background_gradient(value: &str) -> Option<BackgroundGradient> {
     if !lower.starts_with("linear-gradient(") {
         return None;
     }
-    let inner = value
-        .trim_start_matches(|c: char| c != '(')
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim();
+    let inner = value.split_once('(')?.1.strip_suffix(')')?.trim();
 
     // Split on commas not inside parentheses
     let parts = split_css_list(inner);
@@ -790,15 +858,16 @@ pub fn parse_background_gradient(value: &str) -> Option<BackgroundGradient> {
         };
         stop_start = 1;
     } else if let Some(deg) = first.strip_suffix("deg")
-        && let Ok(degrees) = deg.trim().parse::<f32>() {
-            // CSS: 0deg = to top; Bevy: 0 = to top, increasing clockwise — same convention
-            angle = degrees.to_radians();
-            stop_start = 1;
-        }
+        && let Ok(degrees) = deg.trim().parse::<f32>()
+    {
+        // CSS: 0deg = to top; Bevy: 0 = to top, increasing clockwise — same convention
+        angle = degrees.to_radians();
+        stop_start = 1;
+    }
 
     let mut stops = Vec::new();
     for part in &parts[stop_start..] {
-        let tokens: Vec<&str> = part.split_whitespace().collect();
+        let tokens: Vec<&str> = css_tokens(part).collect();
         if tokens.is_empty() {
             continue;
         }
@@ -815,9 +884,9 @@ pub fn parse_background_gradient(value: &str) -> Option<BackgroundGradient> {
         return None;
     }
 
-    Some(BackgroundGradient(vec![Gradient::Linear(LinearGradient::new(
-        angle, stops,
-    ))]))
+    Some(BackgroundGradient(vec![Gradient::Linear(
+        LinearGradient::new(angle, stops),
+    )]))
 }
 
 pub fn style_to_background_gradient(props: &StyleProps) -> Option<BackgroundGradient> {
@@ -850,9 +919,7 @@ pub fn parse_line_break(value: &str) -> Option<LineBreak> {
         "character" | "any-character" | "anycharacter" | "anywhere" | "break-all" => {
             Some(LineBreak::AnyCharacter)
         }
-        "word-or-character" | "wordorcharacter" | "break-word" => {
-            Some(LineBreak::WordOrCharacter)
-        }
+        "word-or-character" | "wordorcharacter" | "break-word" => Some(LineBreak::WordOrCharacter),
         "nowrap" | "no-wrap" | "none" => Some(LineBreak::NoWrap),
         _ => None,
     }
@@ -860,18 +927,6 @@ pub fn parse_line_break(value: &str) -> Option<LineBreak> {
 
 pub fn style_line_break(props: &StyleProps) -> Option<LineBreak> {
     props.line_break.as_deref().and_then(parse_line_break)
-}
-
-/// Combine `textAlign` + `lineBreak` into a single [`TextLayout`] when either is set.
-pub fn style_text_layout(props: &StyleProps) -> Option<TextLayout> {
-    let justify = style_text_align(props);
-    let linebreak = style_line_break(props);
-    match (justify, linebreak) {
-        (None, None) => None,
-        (Some(j), Some(lb)) => Some(TextLayout::new(j, lb)),
-        (Some(j), None) => Some(TextLayout::new_with_justify(j)),
-        (None, Some(lb)) => Some(TextLayout::new_with_linebreak(lb)),
-    }
 }
 
 /// Parse CSS-like `text-shadow`: `offset-x offset-y [blur] [color]`.
@@ -882,7 +937,7 @@ pub fn parse_text_shadow(value: &str) -> Option<TextShadow> {
         return None;
     }
 
-    let tokens: Vec<&str> = value.split_whitespace().collect();
+    let tokens = css_tokens(value);
     let mut lengths: Vec<f32> = Vec::new();
     let mut color = Color::linear_rgba(0.0, 0.0, 0.0, 0.75);
 
@@ -942,14 +997,14 @@ pub fn parse_line_height(value: &str) -> Option<LineHeight> {
             .ok()
             .map(|n| LineHeight::RelativeToFont(n / 100.0));
     }
-    value
-        .parse::<f32>()
-        .ok()
-        .map(LineHeight::RelativeToFont)
+    value.parse::<f32>().ok().map(LineHeight::RelativeToFont)
 }
 
 pub fn style_line_height(props: &StyleProps) -> Option<LineHeight> {
-    props.line_height.as_ref().and_then(|v| parse_line_height(&v.0))
+    props
+        .line_height
+        .as_ref()
+        .and_then(|v| parse_line_height(&v.0))
 }
 
 /// Asset path for fontFamily when it looks like a path; `None` for generic families.
@@ -1013,8 +1068,11 @@ pub fn style_object_fit(props: &StyleProps) -> Option<NodeImageMode> {
 pub fn parse_image_slice(value: &str) -> Option<NodeImageMode> {
     let parts: Vec<f32> = value
         .split_whitespace()
-        .filter_map(length_to_px)
-        .collect();
+        .map(length_to_px)
+        .collect::<Option<_>>()?;
+    if parts.iter().any(|v| !v.is_finite() || *v < 0.) {
+        return None;
+    }
     let border = match parts.as_slice() {
         [all] => BorderRect::all(*all),
         [v, h] => BorderRect {
@@ -1045,7 +1103,11 @@ pub fn parse_image_slice(value: &str) -> Option<NodeImageMode> {
 
 /// Resolve image mode: `imageSlice` wins when set, otherwise `objectFit`.
 pub fn style_image_mode(props: &StyleProps) -> Option<NodeImageMode> {
-    if let Some(slice) = props.image_slice.as_deref().and_then(parse_image_slice) {
+    if let Some(slice) = props
+        .image_slice
+        .as_ref()
+        .and_then(|v| parse_image_slice(&v.0))
+    {
         return Some(slice);
     }
     style_object_fit(props)
@@ -1218,9 +1280,10 @@ fn parse_overflow_clip_margin(value: &str) -> OverflowClipMargin {
     };
 
     if let Some(m) = margin_token
-        && let Val::Px(px) = parse_val(m) {
-            clip = clip.with_margin(px);
-        }
+        && let Val::Px(px) = parse_val(m)
+    {
+        clip = clip.with_margin(px);
+    }
     clip
 }
 
@@ -1235,150 +1298,107 @@ fn parse_grid_auto_flow(value: &str) -> GridAutoFlow {
 }
 
 /// Parse a single grid track sizing function into a RepeatedGridTrack (count 1).
-fn parse_grid_track(token: &str) -> Option<RepeatedGridTrack> {
+fn parse_minmax(value: &str) -> Option<GridTrack> {
+    use MaxTrackSizingFunction as Max;
+    use MinTrackSizingFunction as Min;
+    let (min, max) = value
+        .strip_prefix("minmax(")?
+        .strip_suffix(')')?
+        .split_once(',')?;
+    let min = match min.trim() {
+        "auto" => Min::Auto,
+        "min-content" => Min::MinContent,
+        "max-content" => Min::MaxContent,
+        length => match parse_val(length) {
+            Val::Px(n) => Min::Px(n),
+            Val::Percent(n) => Min::Percent(n),
+            Val::Vw(n) => Min::Vw(n),
+            Val::Vh(n) => Min::Vh(n),
+            Val::VMin(n) => Min::VMin(n),
+            Val::VMax(n) => Min::VMax(n),
+            _ => return None,
+        },
+    };
+    let max = match max.trim() {
+        "auto" => Max::Auto,
+        "min-content" => Max::MinContent,
+        "max-content" => Max::MaxContent,
+        fr if fr.ends_with("fr") => Max::Fraction(fr.strip_suffix("fr")?.parse().ok()?),
+        length => match parse_val(length) {
+            Val::Px(n) => Max::Px(n),
+            Val::Percent(n) => Max::Percent(n),
+            Val::Vw(n) => Max::Vw(n),
+            Val::Vh(n) => Max::Vh(n),
+            Val::VMin(n) => Max::VMin(n),
+            Val::VMax(n) => Max::VMax(n),
+            _ => return None,
+        },
+    };
+    Some(GridTrack::minmax(min, max))
+}
+
+fn parse_grid_track(token: &str) -> GridTrack {
     let token = token.trim().to_lowercase();
-    if token.is_empty() {
-        return None;
+    if let Some(track) = parse_minmax(&token) {
+        return track;
     }
-
-    if token == "auto" {
-        return Some(GridTrack::auto());
+    if let Some(n) = token.strip_suffix("fr").and_then(|s| s.parse::<f32>().ok()) {
+        return GridTrack::flex(n);
     }
-    if token == "min-content" || token == "mincontent" {
-        return Some(GridTrack::min_content());
-    }
-    if token == "max-content" || token == "maxcontent" {
-        return Some(GridTrack::max_content());
-    }
-
-    if let Some(fr) = token.strip_suffix("fr")
-        && let Ok(n) = fr.trim().parse::<f32>() {
-            return Some(GridTrack::flex(n));
-        }
-
-    if let Some(px) = token.strip_suffix("px")
-        && let Ok(n) = px.trim().parse::<f32>() {
-            return Some(GridTrack::px(n));
-        }
-
-    if let Some(pct) = token.strip_suffix('%')
-        && let Ok(n) = pct.trim().parse::<f32>() {
-            return Some(GridTrack::percent(n));
-        }
-
     if let Some(inner) = token
         .strip_prefix("fit-content(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        if let Some(px) = inner.strip_suffix("px")
-            && let Ok(n) = px.trim().parse::<f32>() {
-                return Some(GridTrack::fit_content_px(n));
-            }
-        if let Some(pct) = inner.strip_suffix('%')
-            && let Ok(n) = pct.trim().parse::<f32>() {
-                return Some(GridTrack::fit_content_percent(n));
-            }
+        return match parse_val(inner) {
+            Val::Px(n) => GridTrack::fit_content_px(n),
+            Val::Percent(n) => GridTrack::fit_content_percent(n),
+            _ => GridTrack::auto(),
+        };
     }
-
-    // Plain number → px
-    if let Ok(n) = token.parse::<f32>() {
-        return Some(GridTrack::px(n));
+    match token.as_str() {
+        "auto" => GridTrack::auto(),
+        "min-content" | "mincontent" => GridTrack::min_content(),
+        "max-content" | "maxcontent" => GridTrack::max_content(),
+        _ => match parse_val(&token) {
+            Val::Px(n) => GridTrack::px(n),
+            Val::Percent(n) => GridTrack::percent(n),
+            Val::Vw(n) => GridTrack::vw(n),
+            Val::Vh(n) => GridTrack::vh(n),
+            Val::VMin(n) => GridTrack::vmin(n),
+            Val::VMax(n) => GridTrack::vmax(n),
+            _ => GridTrack::auto(),
+        },
     }
-
-    log::warn!("Unknown grid track '{}', defaulting to auto", token);
-    Some(GridTrack::auto())
 }
 
-/// Parse `grid-template-columns` / `grid-template-rows` track lists.
-/// Supports space-separated tracks and `repeat(N, track)`.
+/// Parse CSS grid track lists, including fixed and responsive repeats.
 pub fn parse_grid_template(value: &str) -> Vec<RepeatedGridTrack> {
     let mut tracks = Vec::new();
-    let mut rest = value.trim();
-
-    while !rest.is_empty() {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            break;
-        }
-
-        if let Some(after_repeat) = rest.strip_prefix("repeat(")
-            && let Some(end) = find_closing_paren(after_repeat) {
-                let inner = &after_repeat[..end];
-                if let Some((count_str, track_str)) = inner.split_once(',') {
-                    let count_str = count_str.trim().to_lowercase();
-                    let track_str = track_str.trim();
-                    let repetition = match count_str.as_str() {
-                        "auto-fill" | "autofill" => {
-                            // Auto-fill/fit only support fixed tracks via RepeatedGridTrack helpers;
-                            // fall back to a single auto track when unsupported.
-                            if let Some(t) = parse_grid_track(track_str) {
-                                tracks.push(t);
-                            }
-                            rest = after_repeat[end + 1..].trim_start();
-                            continue;
-                        }
-                        "auto-fit" | "autofit" => {
-                            if let Some(t) = parse_grid_track(track_str) {
-                                tracks.push(t);
-                            }
-                            rest = after_repeat[end + 1..].trim_start();
-                            continue;
-                        }
-                        _ => count_str.parse::<u16>().unwrap_or(1),
-                    };
-
-                    if let Some(base) = parse_grid_track(track_str) {
-                        // Expand integer repeats into N identical tracks
-                        for _ in 0..repetition {
-                            tracks.push(base.clone());
-                        }
-                    }
-                }
-                rest = after_repeat[end + 1..].trim_start();
+    for token in css_tokens(value) {
+        if let Some((count, sizes)) = token
+            .strip_prefix("repeat(")
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| s.split_once(','))
+        {
+            let sizes = parse_grid_auto_tracks(sizes);
+            if sizes.is_empty() {
                 continue;
             }
-
-        // Take next whitespace-delimited token (or minmax/fit-content call)
-        let (token, remaining) = next_css_token(rest);
-        if let Some(t) = parse_grid_track(token) {
-            tracks.push(t);
+            let repetition = match count.trim() {
+                "auto-fill" | "autofill" => GridTrackRepetition::AutoFill,
+                "auto-fit" | "autofit" => GridTrackRepetition::AutoFit,
+                count => GridTrackRepetition::Count(count.parse::<u16>().unwrap_or(1).max(1)),
+            };
+            tracks.push(RepeatedGridTrack::repeat_many(repetition, sizes));
+        } else {
+            tracks.push(parse_grid_track(token).into());
         }
-        rest = remaining;
     }
-
     tracks
 }
 
 fn parse_grid_auto_tracks(value: &str) -> Vec<GridTrack> {
-    value
-        .split_whitespace()
-        .filter_map(|token| {
-            // parse_grid_track returns RepeatedGridTrack; extract via constructors again
-            let token = token.trim().to_lowercase();
-            if token == "auto" {
-                return Some(GridTrack::auto());
-            }
-            if token == "min-content" || token == "mincontent" {
-                return Some(GridTrack::min_content());
-            }
-            if token == "max-content" || token == "maxcontent" {
-                return Some(GridTrack::max_content());
-            }
-            if let Some(fr) = token.strip_suffix("fr")
-                && let Ok(n) = fr.trim().parse::<f32>() {
-                    return Some(GridTrack::flex(n));
-                }
-            if let Some(px) = token.strip_suffix("px")
-                && let Ok(n) = px.trim().parse::<f32>() {
-                    return Some(GridTrack::px(n));
-                }
-            if let Some(pct) = token.strip_suffix('%')
-                && let Ok(n) = pct.trim().parse::<f32>() {
-                    return Some(GridTrack::percent(n));
-                }
-            token.parse::<f32>().ok().map(GridTrack::px)
-        })
-        .collect()
+    css_tokens(value).map(parse_grid_track).collect()
 }
 
 /// Parse CSS grid-row / grid-column placement.
@@ -1392,13 +1412,15 @@ pub fn parse_grid_placement(value: &str) -> GridPlacement {
     match parts.as_slice() {
         [start] => {
             if let Some(span) = start.strip_prefix("span ")
-                && let Ok(n) = span.trim().parse::<u16>() {
-                    return GridPlacement::span(n.max(1));
-                }
+                && let Ok(n) = span.trim().parse::<u16>()
+            {
+                return GridPlacement::span(n.max(1));
+            }
             if let Ok(n) = start.parse::<i16>()
-                && n != 0 {
-                    return GridPlacement::start(n);
-                }
+                && n != 0
+            {
+                return GridPlacement::start(n);
+            }
             GridPlacement::auto()
         }
         [start, end] => {
@@ -1407,17 +1429,19 @@ pub fn parse_grid_placement(value: &str) -> GridPlacement {
             if let Some(span) = end.strip_prefix("span ") {
                 let span_n = span.trim().parse::<u16>().unwrap_or(1).max(1);
                 if let Ok(s) = start.parse::<i16>()
-                    && s != 0 {
-                        return GridPlacement::start_span(s, span_n);
-                    }
+                    && s != 0
+                {
+                    return GridPlacement::start_span(s, span_n);
+                }
                 return GridPlacement::span(span_n);
             }
             if start == "span" || start.starts_with("span ") {
                 // unusual; treat as span only
                 if let Some(span) = start.strip_prefix("span ")
-                    && let Ok(n) = span.trim().parse::<u16>() {
-                        return GridPlacement::span(n.max(1));
-                    }
+                    && let Ok(n) = span.trim().parse::<u16>()
+                {
+                    return GridPlacement::span(n.max(1));
+                }
             }
             let s = start.parse::<i16>().ok();
             let e = end.parse::<i16>().ok();
@@ -1484,6 +1508,15 @@ fn find_closing_paren(s: &str) -> Option<usize> {
     None
 }
 
+/// Split on whitespace outside functions, retaining nested rgb() and minmax() values.
+fn css_tokens(mut input: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (token, remainder) = next_css_token(input);
+        input = remainder;
+        (!token.is_empty()).then_some(token)
+    })
+}
+
 fn next_css_token(s: &str) -> (&str, &str) {
     let s = s.trim_start();
     if s.is_empty() {
@@ -1493,10 +1526,11 @@ fn next_css_token(s: &str) -> (&str, &str) {
     if let Some(paren) = s.find('(') {
         let name = &s[..paren];
         if !name.contains(char::is_whitespace)
-            && let Some(end) = find_closing_paren(&s[paren + 1..]) {
-                let end_abs = paren + 1 + end + 1;
-                return (&s[..end_abs], s[end_abs..].trim_start());
-            }
+            && let Some(end) = find_closing_paren(&s[paren + 1..])
+        {
+            let end_abs = paren + 1 + end + 1;
+            return (&s[..end_abs], s[end_abs..].trim_start());
+        }
     }
     if let Some(ws) = s.find(char::is_whitespace) {
         (&s[..ws], s[ws..].trim_start())
@@ -1697,11 +1731,18 @@ fn named_color(value: &str) -> Option<Color> {
         "yellowgreen" => (154, 205, 50),
         _ => return None,
     };
-    Some(Color::srgb(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0))
+    Some(Color::srgb(
+        r as f32 / 255.0,
+        g as f32 / 255.0,
+        b as f32 / 255.0,
+    ))
 }
 
 fn parse_hex_color(hex: &str) -> Option<Color> {
     let hex = hex.trim();
+    if !hex.is_ascii() {
+        return None;
+    }
 
     let (r, g, b, a) = match hex.len() {
         3 => {
@@ -1744,7 +1785,11 @@ fn parse_hex_color(hex: &str) -> Option<Color> {
 fn parse_color_channel(s: &str) -> Option<f32> {
     let s = s.trim();
     if let Some(pct) = s.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(|n| (n / 100.0).clamp(0.0, 1.0));
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|n| (n / 100.0).clamp(0.0, 1.0));
     }
     let n: f32 = s.parse().ok()?;
     if n > 1.0 {
@@ -1757,7 +1802,11 @@ fn parse_color_channel(s: &str) -> Option<f32> {
 fn parse_alpha_channel(s: &str) -> Option<f32> {
     let s = s.trim();
     if let Some(pct) = s.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(|n| (n / 100.0).clamp(0.0, 1.0));
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|n| (n / 100.0).clamp(0.0, 1.0));
     }
     s.parse::<f32>().ok().map(|n| n.clamp(0.0, 1.0))
 }
@@ -1830,7 +1879,7 @@ fn parse_hsl_color(value: &str) -> Option<Color> {
     Some(Color::srgba(r, g, b, a))
 }
 
-fn parse_hue(s: &str) -> Option<f32> {
+pub fn parse_hue(s: &str) -> Option<f32> {
     let s = s.trim().to_lowercase();
     if let Some(deg) = s.strip_suffix("deg") {
         return deg.trim().parse().ok();
@@ -1847,7 +1896,11 @@ fn parse_hue(s: &str) -> Option<f32> {
 fn parse_percentage(s: &str) -> Option<f32> {
     let s = s.trim();
     if let Some(pct) = s.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(|n| (n / 100.0).clamp(0.0, 1.0));
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|n| (n / 100.0).clamp(0.0, 1.0));
     }
     s.parse::<f32>().ok().map(|n| {
         if n > 1.0 {
@@ -2227,18 +2280,16 @@ mod tests {
         let style = json_to_style(&one);
         assert_eq!(style.margin, UiRect::all(Val::Px(12.0)));
 
-        let three: StyleProps =
-            serde_json::from_str(r#"{"padding": "1px 2px 3px"}"#).unwrap();
+        let three: StyleProps = serde_json::from_str(r#"{"padding": "1px 2px 3px"}"#).unwrap();
         let style = json_to_style(&three);
         assert_eq!(style.padding.top, Val::Px(1.0));
         assert_eq!(style.padding.right, Val::Px(2.0));
         assert_eq!(style.padding.bottom, Val::Px(3.0));
         assert_eq!(style.padding.left, Val::Px(2.0));
 
-        let override_sides: StyleProps = serde_json::from_str(
-            r#"{"margin": "4px", "marginTop": "10px", "marginLeft": "20px"}"#,
-        )
-        .unwrap();
+        let override_sides: StyleProps =
+            serde_json::from_str(r#"{"margin": "4px", "marginTop": "10px", "marginLeft": "20px"}"#)
+                .unwrap();
         let style = json_to_style(&override_sides);
         assert_eq!(style.margin.top, Val::Px(10.0));
         assert_eq!(style.margin.left, Val::Px(20.0));
@@ -2269,8 +2320,7 @@ mod tests {
         let numeric: StyleProps = serde_json::from_str(r#"{"aspectRatio": 1.5}"#).unwrap();
         assert!((json_to_style(&numeric).aspect_ratio.unwrap() - 1.5).abs() < 0.001);
 
-        let shorthand: StyleProps =
-            serde_json::from_str(r#"{"overflow": "hidden"}"#).unwrap();
+        let shorthand: StyleProps = serde_json::from_str(r#"{"overflow": "hidden"}"#).unwrap();
         let style = json_to_style(&shorthand);
         assert_eq!(style.overflow.x, OverflowAxis::Clip);
         assert_eq!(style.overflow.y, OverflowAxis::Clip);
@@ -2292,7 +2342,10 @@ mod tests {
         let style = json_to_style(&props);
         assert_eq!(style.display, Display::Grid);
         assert_eq!(style.grid_template_columns.len(), 3);
-        assert_eq!(style.grid_template_rows.len(), 2);
+        assert_eq!(
+            style.grid_template_rows,
+            vec![RepeatedGridTrack::px::<RepeatedGridTrack>(2, 50.)]
+        );
         assert_eq!(style.grid_auto_flow, GridAutoFlow::RowDense);
         assert_eq!(style.grid_column, GridPlacement::start_span(1, 2));
         assert_eq!(style.grid_row, GridPlacement::start_end(2, 4));
@@ -2410,28 +2463,24 @@ mod tests {
         let grad = style_to_background_gradient(&props).unwrap();
         assert_eq!(grad.0.len(), 1);
 
-        let via_image: StyleProps = serde_json::from_str(
-            r#"{"backgroundImage": "linear-gradient(90deg, red, blue)"}"#,
-        )
-        .unwrap();
+        let via_image: StyleProps =
+            serde_json::from_str(r#"{"backgroundImage": "linear-gradient(90deg, red, blue)"}"#)
+                .unwrap();
         assert!(style_to_background_gradient(&via_image).is_some());
     }
 
     #[test]
     fn test_multi_layer_shadow_and_gradient_stops() {
-        let multi = parse_box_shadow(
-            "1px 2px 3px red, 4px 5px 6px 7px rgba(0, 0, 0, 0.25)",
-        )
-        .unwrap();
+        let multi =
+            parse_box_shadow("1px 2px 3px red, 4px 5px 6px 7px rgba(0, 0, 0, 0.25)").unwrap();
         assert_eq!(multi.0.len(), 2);
         assert_eq!(multi.0[0].x_offset, Val::Px(1.0));
         assert_eq!(multi.0[1].spread_radius, Val::Px(7.0));
         assert!(parse_box_shadow("none").is_none());
 
-        let stops = parse_background_gradient(
-            "linear-gradient(45deg, red 0%, blue 50%, green 100%)",
-        )
-        .unwrap();
+        let stops =
+            parse_background_gradient("linear-gradient(45deg, red 0%, blue 50%, green 100%)")
+                .unwrap();
         assert_eq!(stops.0.len(), 1);
         if let Gradient::Linear(linear) = &stops.0[0] {
             assert_eq!(linear.stops.len(), 3);
@@ -2517,9 +2566,6 @@ mod tests {
 
         assert_eq!(style_text_align(&props), Some(Justify::Center));
         assert_eq!(style_line_break(&props), Some(LineBreak::NoWrap));
-        let layout = style_text_layout(&props).unwrap();
-        assert_eq!(layout.justify, Justify::Center);
-        assert_eq!(layout.linebreak, LineBreak::NoWrap);
         let shadow = style_text_shadow(&props).unwrap();
         assert_eq!(shadow.offset, Vec2::new(2.0, 3.0));
         assert_eq!(
@@ -2550,8 +2596,7 @@ mod tests {
             Some(NodeImageMode::Sliced(_))
         ));
         assert!(style_tint(&props).is_some());
-        let tint_only: StyleProps =
-            serde_json::from_str(r#"{"tintColor": "lime"}"#).unwrap();
+        let tint_only: StyleProps = serde_json::from_str(r#"{"tintColor": "lime"}"#).unwrap();
         assert!(style_tint(&tint_only).is_some());
         assert!((style_opacity(&props).unwrap() - 0.5).abs() < 0.001);
         assert_eq!(parse_opacity("75%"), Some(0.75));
@@ -2563,8 +2608,7 @@ mod tests {
         assert_eq!(parse_pointer_events("AUTO"), Some(PointerEvents::Auto));
         assert!(parse_pointer_events("visiblePainted").is_none());
 
-        let props: StyleProps =
-            serde_json::from_str(r#"{"pointerEvents": "none"}"#).unwrap();
+        let props: StyleProps = serde_json::from_str(r#"{"pointerEvents": "none"}"#).unwrap();
         assert_eq!(style_pointer_events(&props), Some(PointerEvents::None));
     }
 
@@ -2595,9 +2639,7 @@ mod tests {
             props.focused.as_ref().unwrap().border_color.as_deref(),
             Some("#4af")
         );
-        assert!(
-            (props.transition.duration_secs("backgroundColor").unwrap() - 0.1).abs() < 0.001
-        );
+        assert!((props.transition.duration_secs("backgroundColor").unwrap() - 0.1).abs() < 0.001);
         assert!(props.has_interaction_styles());
 
         let resolved = resolve_interaction_style(
@@ -2663,9 +2705,7 @@ mod tests {
             r#"{"backgroundColor":"red","opacity":0.5,"transition":{"backgroundColor":100,"opacity":200}}"#,
         )
         .unwrap();
-        assert!(
-            (props.transition.duration_secs("backgroundColor").unwrap() - 0.1).abs() < 0.001
-        );
+        assert!((props.transition.duration_secs("backgroundColor").unwrap() - 0.1).abs() < 0.001);
         assert!((props.transition.duration_secs("opacity").unwrap() - 0.2).abs() < 0.001);
 
         let multi = parse_transition_string("backgroundColor 100ms, opacity 0.2s");
@@ -2673,8 +2713,7 @@ mod tests {
 
         let base: StyleProps =
             serde_json::from_str(r##"{"backgroundColor":"#333","width":100}"##).unwrap();
-        let overlay: StyleProps =
-            serde_json::from_str(r##"{"backgroundColor":"#555"}"##).unwrap();
+        let overlay: StyleProps = serde_json::from_str(r##"{"backgroundColor":"#555"}"##).unwrap();
         let merged = merge_style_props(&base, &overlay);
         assert_eq!(merged.background_color.as_deref(), Some("#555"));
         assert_eq!(merged.width.as_ref().unwrap().0, "100px");

@@ -2,9 +2,9 @@ use bevy::camera::NormalizedRenderTarget;
 use bevy::ecs::archetype::Archetypes;
 use bevy::ecs::component::Components;
 use bevy::ecs::entity::Entities;
+use bevy::input::ButtonState;
 use bevy::input::keyboard::KeyboardInput;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
-use bevy::input::ButtonState;
 use bevy::picking::hover::HoverMap;
 use bevy::prelude::*;
 use bevy::ui::{ComputedUiTargetCamera, OverflowAxis, RelativeCursorPosition, ScrollPosition};
@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::js_bevy::JsClientResource;
 use crate::react::event_queue::{
-    keyboard_modifiers, logical_key_to_string, pointer_payload, scroll_payload, wheel_payload,
-    FLUSH_EVENTS_SCRIPT, ReactEventQueue, ReactFocusCommand,
+    FLUSH_EVENTS_SCRIPT, ReactEventQueue, ReactFocusCommand, keyboard_modifiers,
+    logical_key_to_string, pointer_payload, scroll_payload, wheel_payload,
 };
 use crate::react::systems::{Focusable, FocusedNode, ReactNode, ReactRoot};
 
@@ -52,6 +52,7 @@ pub fn handle_input_interactions(
         Option<&mut PreviousInteraction>,
         Option<&RelativeCursorPosition>,
         Option<&ComputedUiTargetCamera>,
+        Option<&Pickable>,
     )>,
     event_queue: Option<Res<ReactEventQueue>>,
     mut focused: ResMut<FocusedNode>,
@@ -69,9 +70,27 @@ pub fn handle_input_interactions(
 
     let primary = primary_window.iter().next();
 
-    for (entity, interaction, react_node, focusable, button, prev, relative, target_camera) in
-        &mut query
+    for (
+        entity,
+        interaction,
+        react_node,
+        focusable,
+        button,
+        prev,
+        relative,
+        target_camera,
+        pickable,
+    ) in &mut query
     {
+        // Legacy Interaction can still report a press for FocusPolicy::Pass.
+        if pickable.is_some_and(|p| !p.is_hoverable) {
+            if let Some(mut prev) = prev
+                && prev.0 != Interaction::None
+            {
+                prev.0 = Interaction::None;
+            }
+            continue;
+        }
         let prev_interaction = prev.as_ref().map(|p| p.0).unwrap_or(Interaction::None);
 
         if *interaction == prev_interaction {
@@ -99,10 +118,7 @@ pub fn handle_input_interactions(
             prev_interaction,
             Interaction::Hovered | Interaction::Pressed
         );
-        let is_hovered = matches!(
-            *interaction,
-            Interaction::Hovered | Interaction::Pressed
-        );
+        let is_hovered = matches!(*interaction, Interaction::Hovered | Interaction::Pressed);
         let was_pressed = prev_interaction == Interaction::Pressed;
         let is_pressed = *interaction == Interaction::Pressed;
 
@@ -111,13 +127,7 @@ pub fn handle_input_interactions(
         // every keystroke re-layout that puts text under the cursor would blur.
         if is_pressed && !was_pressed {
             if can_focus {
-                apply_focus(
-                    &mut focused,
-                    &event_queue,
-                    entity,
-                    node_id,
-                    root_id.clone(),
-                );
+                apply_focus(&mut focused, &event_queue, entity, node_id, root_id.clone());
             } else if let Some((focus_entity, focus_node_id)) =
                 find_focus_ancestor(entity, &parents, &focus_targets)
             {
@@ -172,6 +182,7 @@ pub fn handle_pointer_move(
             &ReactNode,
             &RelativeCursorPosition,
             Option<&ComputedUiTargetCamera>,
+            Option<&Pickable>,
         ),
         Changed<RelativeCursorPosition>,
     >,
@@ -188,9 +199,9 @@ pub fn handle_pointer_move(
 
     let primary = primary_window.iter().next();
 
-    for (entity, interaction, react_node, relative, target_camera) in &query {
+    for (entity, interaction, react_node, relative, target_camera, pickable) in &query {
         // Only emit while the pointer is over or capturing the node.
-        if matches!(*interaction, Interaction::None) {
+        if matches!(*interaction, Interaction::None) || pickable.is_some_and(|p| !p.is_hoverable) {
             continue;
         }
 
@@ -212,7 +223,7 @@ pub fn handle_pointer_move(
 /// Blur when the primary mouse button is pressed over empty space (no React UI hit).
 pub fn handle_click_outside_blur(
     mouse: Res<ButtonInput<MouseButton>>,
-    interactions: Query<&Interaction, With<ReactNode>>,
+    interactions: Query<(&Interaction, Option<&Pickable>), With<ReactNode>>,
     event_queue: Option<Res<ReactEventQueue>>,
     mut focused: ResMut<FocusedNode>,
 ) {
@@ -226,7 +237,7 @@ pub fn handle_click_outside_blur(
 
     let any_over_ui = interactions
         .iter()
-        .any(|i| !matches!(*i, Interaction::None));
+        .any(|(i, p)| !matches!(*i, Interaction::None) && p.is_none_or(|p| p.is_hoverable));
 
     if !any_over_ui {
         clear_focus(&mut focused, &event_queue);
@@ -255,9 +266,7 @@ pub fn handle_wheel_scroll(
 
     for mouse_wheel in mouse_wheel_reader.read() {
         let mut delta = match mouse_wheel.unit {
-            MouseScrollUnit::Line => {
-                Vec2::new(mouse_wheel.x, mouse_wheel.y) * SCROLL_LINE_HEIGHT
-            }
+            MouseScrollUnit::Line => Vec2::new(mouse_wheel.x, mouse_wheel.y) * SCROLL_LINE_HEIGHT,
             MouseScrollUnit::Pixel => Vec2::new(mouse_wheel.x, mouse_wheel.y),
         };
 
@@ -499,13 +508,23 @@ fn apply_focus_command(
                 return;
             }
 
-            let resolved_root = root_id.or_else(|| find_root_id(entity, parents, roots));
-            let Some(resolved_root) = resolved_root else {
+            let Some(resolved_root) = find_root_id(entity, parents, roots) else {
                 log::warn!("RequestReactFocus: no ReactRoot for node_id={node_id}");
                 return;
             };
 
-            apply_focus(focused, event_queue, entity, react_node.node_id, resolved_root);
+            if root_id.is_some_and(|id| id != resolved_root) {
+                log::warn!("RequestReactFocus: mismatched ReactRoot for node_id={node_id}");
+                return;
+            }
+
+            apply_focus(
+                focused,
+                event_queue,
+                entity,
+                react_node.node_id,
+                resolved_root,
+            );
         }
     }
 }
@@ -523,6 +542,10 @@ pub fn apply_focus_requests(
     let Some(event_queue) = event_queue else {
         return;
     };
+
+    if focused.entity.is_some_and(|e| !targets.contains(e)) {
+        *focused = FocusedNode::default();
+    }
 
     for _ in blur_requests.read() {
         clear_focus(&mut focused, &event_queue);
@@ -614,11 +637,7 @@ fn navigate_focus(
             }
             None => {
                 // Focused id not in list — jump to first/last
-                if forward {
-                    0
-                } else {
-                    targets.len() - 1
-                }
+                if forward { 0 } else { targets.len() - 1 }
             }
         },
         None => {
@@ -631,13 +650,7 @@ fn navigate_focus(
     };
 
     let (entity, node_id, root_id, _) = &targets[next_index];
-    apply_focus(
-        focused,
-        event_queue,
-        *entity,
-        *node_id,
-        root_id.clone(),
-    );
+    apply_focus(focused, event_queue, *entity, *node_id, root_id.clone());
 }
 
 /// Handle keyboard input: Tab/arrow focus navigation, then forward keys to the focused node.
@@ -654,6 +667,9 @@ pub fn handle_keyboard_input(
         return;
     };
 
+    if keyboard_events.is_empty() {
+        return;
+    }
     let focus_list = collect_focus_targets(&roots, &children, &targets);
     let modifiers = keyboard_modifiers(&keyboard);
 
@@ -713,13 +729,6 @@ pub fn handle_keyboard_input(
             payload.insert("text".to_string(), json!(text.to_string()));
         }
 
-        log::debug!(
-            "Keyboard event: type={}, key={}, focused_node={}",
-            event_type,
-            payload.get("key").and_then(|v| v.as_str()).unwrap_or(""),
-            focused_node_id
-        );
-
         event_queue.push_event(
             root_id.clone(),
             focused_node_id,
@@ -741,7 +750,7 @@ pub fn flush_react_events(
         return;
     };
 
-    if event_queue.is_empty() {
+    if !event_queue.schedule_flush() {
         return;
     }
 
@@ -768,5 +777,43 @@ pub fn inspect(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignored_pickables_cannot_emit_legacy_pointer_events_or_take_focus() {
+        let mut app = App::new();
+        app.init_resource::<ReactEventQueue>()
+            .init_resource::<FocusedNode>()
+            .add_systems(
+                Update,
+                (handle_input_interactions, handle_pointer_move).chain(),
+            );
+        let root = app.world_mut().spawn(ReactRoot::new()).id();
+        let button = app
+            .world_mut()
+            .spawn((
+                ReactNode { node_id: 1 },
+                Button,
+                Interaction::Pressed,
+                RelativeCursorPosition::default(),
+                Pickable::IGNORE,
+                ChildOf(root),
+            ))
+            .id();
+
+        app.update();
+        assert!(app.world().resource::<ReactEventQueue>().is_empty());
+        assert!(app.world().resource::<FocusedNode>().node_id.is_none());
+
+        app.world_mut().entity_mut(button).remove::<Pickable>();
+        app.update();
+        let events = app.world().resource::<ReactEventQueue>().drain();
+        assert!(events.iter().any(|event| event.event_type == "press"));
+        assert_eq!(app.world().resource::<FocusedNode>().node_id, Some(1));
     }
 }

@@ -5,9 +5,7 @@ use boa_engine::context::HostHooks;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::{Context, JsObject};
 
-use crate::js::error_report::{
-    JsErrorReporter, JsErrorSource, append_vm_stack, format_js_value,
-};
+use crate::js::error_report::{JsErrorReporter, JsErrorSource, append_vm_stack, format_js_value};
 
 /// [`HostHooks`] that forward unhandled promise rejections to `log` / [`JsErrorReporter`].
 pub struct LoggingHostHooks {

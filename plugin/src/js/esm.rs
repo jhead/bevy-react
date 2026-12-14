@@ -1,28 +1,28 @@
 use boa_engine::module::ModuleLoader;
-use boa_engine::{Context, JsError, JsNativeError, JsObject, JsString, Module, Source};
-#[cfg(not(target_arch = "wasm32"))]
-use tokio::runtime::{self, Runtime};
+use boa_engine::{Context, JsNativeError, JsObject, JsString, Module};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub(crate) struct FetchModuleLoader {
-    #[cfg(not(target_arch = "wasm32"))]
-    runtime: Runtime,
     local_modules: RefCell<HashMap<String, Module>>,
+    #[cfg(feature = "fetch")]
+    generation: std::cell::Cell<u64>,
 }
 
 impl FetchModuleLoader {
     pub(crate) fn new() -> Self {
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            runtime: runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("failed to build ESM fetch tokio runtime"),
             local_modules: RefCell::new(HashMap::new()),
+            #[cfg(feature = "fetch")]
+            generation: Default::default(),
         }
+    }
+
+    pub fn remove(&self, name: &str) {
+        self.local_modules.borrow_mut().remove(name);
     }
 
     pub fn insert(&self, specifier: impl Into<String>, module: Module) {
@@ -33,13 +33,17 @@ impl FetchModuleLoader {
         log::info!("Cached local module: {}", specifier);
     }
 
-    /// Drop all cached modules so the next import re-fetches / re-parses.
-    /// Used by Vite HMR full reload to avoid serving stale transitive deps.
-    pub fn clear(&self) {
+    /// Preserve Vite's own connection and heartbeat across application reloads.
+    pub fn clear(&self, keep_vite_client: bool) {
+        #[cfg(feature = "fetch")]
+        self.generation.set(self.generation.get().wrapping_add(1));
         let mut cache = self.local_modules.borrow_mut();
         let count = cache.len();
-        cache.clear();
-        log::info!("Cleared ESM module cache ({count} entries)");
+        cache.retain(|key, _| {
+            keep_vite_client
+                && url::Url::parse(key).is_ok_and(|url| url.path().ends_with("/@vite/client"))
+        });
+        log::debug!("Evicted {} ESM modules", count - cache.len());
     }
 }
 
@@ -52,13 +56,18 @@ impl ModuleLoader for FetchModuleLoader {
     ) {
         log::info!("Initializing import meta");
 
-        let Some(module_path) =  module.path().map(|path| path.to_string_lossy().to_string()) else {
+        let Some(module_path) = module.path().map(|path| path.to_string_lossy().to_string()) else {
             log::warn!("Module path is None while initializing import_meta");
             return;
         };
 
         // Set import_meta.url = module.path
-        if let Err(e) = import_meta.set(JsString::from("url"),JsString::from(module_path), false, context) {
+        if let Err(e) = import_meta.set(
+            JsString::from("url"),
+            JsString::from(module_path),
+            false,
+            context,
+        ) {
             log::warn!("Failed to set 'url' in import_meta: {:?}", e);
         }
     }
@@ -113,46 +122,42 @@ impl ModuleLoader for FetchModuleLoader {
             return Ok(module.clone());
         }
 
-        // Run reqwest in a blocking task using the static runtime,
-        // because this might be called from a context without a tokio runtime (e.g. Bevy ECS thread).
-        #[cfg(not(target_arch = "wasm32"))]
-        let body = self.runtime.block_on(async {
-            let response = reqwest::get(&resolved_specifier).await.map_err(|e| {
-                JsError::from_native(
-                    JsNativeError::typ().with_message(format!("Fetch error: {}", e)),
-                )
-            })?;
+        #[cfg(not(feature = "fetch"))]
+        {
+            let _ = context;
+            Err(JsNativeError::typ()
+                .with_message(format!("Module '{resolved_specifier}' was not preloaded and the fetch feature is disabled"))
+                .into())
+        }
 
-            let body = response.text().await.map_err(|e| {
-                JsError::from_native(
-                    JsNativeError::typ().with_message(format!("Fetch resposne error: {}", e)),
-                )
-            })?;
-
-            Ok::<_, boa_engine::JsError>(body)
-        })?;
-
-        #[cfg(target_arch = "wasm32")]
-        let body = {
-            let response = reqwest::get(&resolved_specifier).await.map_err(|e| {
-                JsError::from_native(
-                    JsNativeError::typ().with_message(format!("Fetch error: {}", e)),
-                )
-            })?;
-
-            let body = response.text().await.map_err(|e| {
-                JsError::from_native(
-                    JsNativeError::typ().with_message(format!("Fetch resposne error: {}", e)),
-                )
-            })?;
-
-            body
-        };
-
-        let src = Source::from_bytes(body.as_bytes()).with_path(Path::new(&resolved_specifier));
-        let module = Module::parse(src, None, &mut context.borrow_mut())?;
-
-        self.insert(resolved_specifier.clone(), module.clone());
-        Ok(module)
+        #[cfg(feature = "fetch")]
+        {
+            let generation = self.generation.get();
+            let response = reqwest::get(&resolved_specifier)
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|err| {
+                    JsNativeError::typ().with_message(format!("Module {resolved_specifier}: {err}"))
+                })?;
+            let body = response
+                .text()
+                .await
+                .map_err(|err| JsNativeError::typ().with_message(format!("Module body: {err}")))?;
+            // Parallel imports of the same URL must resolve to the *same*
+            // Module object. Another request can finish during either await.
+            if self.generation.get() != generation {
+                return Err(JsNativeError::typ()
+                    .with_message("Import superseded by reload")
+                    .into());
+            }
+            if let Some(module) = self.local_modules.borrow().get(&resolved_specifier) {
+                return Ok(module.clone());
+            }
+            let src = boa_engine::Source::from_bytes(body.as_bytes())
+                .with_path(Path::new(&resolved_specifier));
+            let module = Module::parse(src, None, &mut context.borrow_mut())?;
+            self.insert(resolved_specifier, module.clone());
+            Ok(module)
+        }
     }
 }

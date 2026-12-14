@@ -1,24 +1,13 @@
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc;
+#[cfg(target_arch = "wasm32")]
+use std::collections::VecDeque;
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Mutex;
-#[cfg(target_arch = "wasm32")]
-use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
 
 use crate::js::error_report::JsErrorReporter;
 use crate::js::{JsCommand, JsEngineExtension};
-
-/// WASM: wraps `boa_engine::Context` to satisfy `Send + Sync` bounds required by `Arc<Mutex<T>>`.
-///
-/// Sound because WASM targets are single-threaded — the Mutex never actually contends.
-#[cfg(target_arch = "wasm32")]
-pub(crate) struct WasmContext(pub(crate) boa_engine::Context);
-
-#[cfg(target_arch = "wasm32")]
-unsafe impl Send for WasmContext {}
-#[cfg(target_arch = "wasm32")]
-unsafe impl Sync for WasmContext {}
 
 /// Client handle for communicating with the JS engine.
 ///
@@ -29,10 +18,12 @@ unsafe impl Sync for WasmContext {}
 pub struct JsEngineClient {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) sender: mpsc::Sender<JsCommand>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) flush_pending: Arc<std::sync::atomic::AtomicBool>,
 
-    /// The Boa context, set once by `JsEngine::start()`.
+    /// Key into the thread-local driver registry.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) context: Arc<Mutex<Option<WasmContext>>>,
+    pub(crate) engine_id: u64,
 
     /// Commands enqueued by Bevy systems (or JS callbacks calling back into Rust).
     /// Drained synchronously on each `flush_event_loop` call.
@@ -58,6 +49,13 @@ impl JsEngineClient {
     /// due timers, host futures) without blocking.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn flush_event_loop(&self) {
+        // A busy worker only needs one wakeup, even if many frames elapsed.
+        if self
+            .flush_pending
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
         if let Err(e) = self.sender.send(JsCommand::FlushEventLoop) {
             log::warn!("Failed to send flush event loop command: {e}");
         }
@@ -65,25 +63,7 @@ impl JsEngineClient {
 
     #[cfg(target_arch = "wasm32")]
     pub fn flush_event_loop(&self) {
-        // Drain the queue first, releasing the lock before we touch the context.
-        // This allows JS callbacks that fire during command processing to enqueue
-        // new commands (via execute/load_esm_module) without deadlocking.
-        let commands: Vec<JsCommand> = {
-            let Ok(mut q) = self.queue.lock() else {
-                log::error!("JS command queue mutex poisoned during flush");
-                return;
-            };
-            q.drain(..).collect()
-        };
-
-        if let Ok(mut ctx_opt) = self.context.lock() {
-            if let Some(ctx) = ctx_opt.as_mut() {
-                for cmd in commands {
-                    wasm::process_command(&mut ctx.0, cmd, self);
-                }
-                wasm::flush_jobs(&mut ctx.0, self);
-            }
-        }
+        super::engine_wasm::pump(self);
     }
 
     /// Load an ES module by name and source.
@@ -124,6 +104,16 @@ impl JsEngineClient {
             return;
         };
         q.push_back(JsCommand::ClearEsmModuleCache);
+    }
+
+    /// Keep the Vite client alive so each reload shares the same socket.
+    pub(crate) fn reload_vite_modules(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = self.sender.send(JsCommand::ReloadViteModules);
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.push_back(JsCommand::ReloadViteModules);
+        }
     }
 
     /// Execute a JS script.
@@ -172,10 +162,7 @@ impl JsEngineClient {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            // Drop the context so in-flight job state cannot be polled again.
-            if let Ok(mut ctx_opt) = self.context.lock() {
-                *ctx_opt = None;
-            }
+            super::engine_wasm::stop(self.engine_id);
             if let Ok(mut q) = self.queue.lock() {
                 q.clear();
             }
@@ -184,40 +171,42 @@ impl JsEngineClient {
 }
 
 #[cfg(target_arch = "wasm32")]
-mod wasm {
-    use boa_engine::{Context, Module, Source};
+pub(super) mod wasm {
+    use super::JsEngineClient;
     use crate::js::JsCommand;
     use crate::js::error_report::{JsErrorSource, format_js_error};
     use crate::js::esm::FetchModuleLoader;
-    use super::JsEngineClient;
+    use boa_engine::{Context, Module, Source};
 
     /// Process a single command against the Boa context.
     ///
-    /// Called with the context lock held but the queue lock released, so that
+    /// Called with the command queue lock released, so that
     /// any `client.execute()` calls triggered by JS code enqueue into the queue
     /// without deadlocking — they'll be picked up on the next frame.
-    pub(super) fn process_command(context: &mut Context, cmd: JsCommand, client: &JsEngineClient) {
+    pub(crate) fn process_command(context: &mut Context, cmd: JsCommand, client: &JsEngineClient) {
         match cmd {
             JsCommand::Execute { source } => {
-                log::info!("Executing script ({} bytes)...", source.len());
+                log::trace!("Executing script ({} bytes)...", source.len());
                 let src = Source::from_bytes(source.as_bytes());
                 if let Err(e) = context.eval(src) {
                     let (message, stack) = format_js_error(&e, context);
-                    client.reporter.report_message(
-                        JsErrorSource::Script,
-                        message,
-                        stack,
-                    );
+                    client
+                        .reporter
+                        .report_message(JsErrorSource::Script, message, stack);
                 }
-                flush_jobs(context, client);
             }
             JsCommand::LoadEsmModule { name, source } => {
+                // A failed replacement must never import a stale copy by name.
+                if let Some(loader) = context.downcast_module_loader::<FetchModuleLoader>() {
+                    loader.remove(&name);
+                }
                 log::info!("Loading ES module {name} ({} bytes)...", source.len());
                 let src = Source::from_bytes(source.as_bytes());
                 match Module::parse(src, None, context) {
                     Ok(module) => {
                         let _promise = module.load_link_evaluate(context);
-                        if let Some(loader) = context.downcast_module_loader::<FetchModuleLoader>() {
+                        if let Some(loader) = context.downcast_module_loader::<FetchModuleLoader>()
+                        {
                             log::info!("Registering ESM module: {name}");
                             loader.insert(name, module);
                         }
@@ -231,34 +220,18 @@ mod wasm {
                         );
                     }
                 }
-                flush_jobs(context, client);
             }
-            JsCommand::ClearEsmModuleCache => {
+            JsCommand::ClearEsmModuleCache | JsCommand::ReloadViteModules => {
                 if let Some(loader) = context.downcast_module_loader::<FetchModuleLoader>() {
-                    loader.clear();
+                    loader.clear(matches!(cmd, JsCommand::ReloadViteModules));
                 }
-                flush_jobs(context, client);
             }
             JsCommand::RegisterExtension { extension } => {
                 if let Err(e) = extension.register(context, client.clone()) {
                     log::error!("Failed to register extension: {e:?}");
                 }
-                flush_jobs(context, client);
             }
             JsCommand::FlushEventLoop | JsCommand::Shutdown => {}
-        }
-    }
-
-    pub(super) fn flush_jobs(context: &mut Context, client: &JsEngineClient) {
-        // Uses FrameJobExecutor (installed in builder on wasm32): budgeted pump of
-        // ready promise/timeout/generic jobs plus a non-blocking poll of host
-        // futures. Must not call SimpleJobExecutor's block_on path — that busy-spins
-        // on wasm32 and the browser kills the script.
-        if let Err(e) = context.run_jobs() {
-            let (message, stack) = format_js_error(&e, context);
-            client
-                .reporter
-                .report_message(JsErrorSource::Job, message, stack);
         }
     }
 }

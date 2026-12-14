@@ -41,6 +41,8 @@ pub enum ReactFocusCommand {
 #[derive(Default)]
 struct ReactEventQueueInner {
     events: VecDeque<ReactEvent>,
+    flush_scheduled: bool,
+    mount_results: Vec<(String, u64, Option<String>)>,
     focus_commands: VecDeque<ReactFocusCommand>,
 }
 
@@ -95,6 +97,19 @@ impl ReactEventQueue {
         }
     }
 
+    pub(crate) fn report_mount(&self, root: String, attempt: u64, error: Option<String>) {
+        if let Ok(mut q) = self.inner.lock() {
+            q.mount_results.push((root, attempt, error));
+        }
+    }
+
+    pub(crate) fn take_mount_results(&self) -> Vec<(String, u64, Option<String>)> {
+        self.inner
+            .lock()
+            .map(|mut q| std::mem::take(&mut q.mount_results))
+            .unwrap_or_default()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner
             .lock()
@@ -102,10 +117,32 @@ impl ReactEventQueue {
             .unwrap_or(true)
     }
 
+    pub(crate) fn reset_context(&self) {
+        if let Ok(mut q) = self.inner.lock() {
+            *q = ReactEventQueueInner::default();
+        }
+    }
+
+    /// Coalesce flush commands while the worker is busy, without discarding
+    /// key presses or other discrete events.
+    pub(crate) fn schedule_flush(&self) -> bool {
+        let Ok(mut q) = self.inner.lock() else {
+            return false;
+        };
+        if q.flush_scheduled || q.events.is_empty() {
+            return false;
+        }
+        q.flush_scheduled = true;
+        true
+    }
+
     pub fn drain(&self) -> Vec<ReactEvent> {
         self.inner
             .lock()
-            .map(|mut q| q.events.drain(..).collect())
+            .map(|mut q| {
+                q.flush_scheduled = false;
+                q.events.drain(..).collect()
+            })
             .unwrap_or_default()
     }
 
@@ -210,10 +247,7 @@ pub fn logical_key_to_string(key: &Key) -> String {
         other => {
             // Named keys (media, browser, etc.): Debug name without the enum path noise.
             let debug = format!("{other:?}");
-            debug
-                .strip_prefix("Key::")
-                .unwrap_or(&debug)
-                .to_string()
+            debug.strip_prefix("Key::").unwrap_or(&debug).to_string()
         }
     }
 }

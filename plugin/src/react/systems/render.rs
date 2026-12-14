@@ -1,16 +1,11 @@
 use bevy::prelude::*;
-use bevy::text::TextLayout;
-use bevy::ui::FocusPolicy;
 
 use crate::react::client::ReactClientProto;
 use crate::react::components_registry::{self, ReactEntityMap};
-use crate::react::style::{
-    json_to_style, parse_color, parse_props, parse_val, style_font_family, style_line_height,
-    style_object_fit, style_opacity, style_pointer_events, style_text_align, style_tint,
-    style_to_background_gradient, style_to_border_color, style_to_border_radius,
-    style_to_box_shadow, PointerEvents, StyleProps,
+use crate::react::style::{NodeProps, parse_props};
+use crate::react::systems::interaction_style::{
+    apply_style, refresh_inheritance, sync_react_style_state,
 };
-use crate::react::systems::interaction_style::sync_react_style_state;
 use crate::react::systems::types::*;
 use crate::react::widgets::{
     insert_button_widget, insert_checkbox_widget, insert_slider_thumb, insert_slider_widget,
@@ -21,13 +16,11 @@ use crate::react::widgets::{
 pub fn process_react_messages(
     mut commands: Commands,
     receiver: Option<Res<ReactMessageReceiver>>,
-    asset_server: Res<AssetServer>,
     root_map: Res<ReactRootMap>,
     entity_map: Res<ReactEntityMap>,
     default_font: Option<Res<ReactDefaultFont>>,
     root_fonts: Query<&ReactRootFont>,
     mut contexts: Query<(Entity, Mut<ReactContext>)>,
-    text_nodes: Query<(), With<ReactTextNode>>,
 ) {
     let Some(receiver) = receiver else {
         return;
@@ -36,7 +29,7 @@ pub fn process_react_messages(
     let plugin_default = default_font.and_then(|f| f.0.clone());
 
     // Process all pending messages
-    while let Some(message) = receiver.0.try_recv() {
+    for message in receiver.0.drain() {
         log::trace!("Processing React message: {:?}", message);
         match message {
             ReactClientProto::CreateNode {
@@ -56,7 +49,6 @@ pub fn process_react_messages(
                 handle_create_node(
                     &mut commands,
                     context.as_mut(),
-                    &asset_server,
                     fallback_font.as_ref(),
                     &entity_map,
                     node_id,
@@ -136,22 +128,15 @@ pub fn process_react_messages(
                     continue;
                 };
 
-                let is_text = context
-                    .nodes
-                    .get(&node_id)
-                    .map(|entity| text_nodes.get(*entity).is_ok())
-                    .unwrap_or(false);
                 let fallback_font = resolve_fallback_font(*root, &root_fonts, &plugin_default);
 
                 handle_update_node(
                     &mut commands,
                     context.as_mut(),
-                    &asset_server,
                     fallback_font.as_ref(),
                     &entity_map,
                     node_id,
                     &props_json,
-                    is_text,
                 );
             }
 
@@ -246,7 +231,6 @@ fn resolve_fallback_font(
 fn handle_create_node(
     commands: &mut Commands,
     context: &mut ReactContext,
-    asset_server: &AssetServer,
     fallback_font: Option<&Handle<Font>>,
     entity_map: &ReactEntityMap,
     node_id: u64,
@@ -254,7 +238,7 @@ fn handle_create_node(
     props_json: &str,
 ) {
     let props = parse_props(props_json);
-    let style = props.style.as_ref().map(json_to_style).unwrap_or_default();
+    let style = Node::default();
 
     let mut entity_commands = match node_type {
         "bevy-button" => {
@@ -282,50 +266,8 @@ fn handle_create_node(
             cmd
         }
 
-        "bevy-image" => {
-            // Image node
-            let mut cmd = commands.spawn((style, ReactNode { node_id }));
-
-            if let Some(image_path) = props.src.clone().or(props.image.clone()) {
-                let image_handle: Handle<Image> = asset_server.load(image_path);
-                let mut image_node = ImageNode::new(image_handle);
-                if let Some(ref style_props) = props.style {
-                    if let Some(mode) = style_object_fit(style_props) {
-                        image_node.image_mode = mode;
-                    }
-                    if let Some(tint) = style_tint(style_props) {
-                        image_node.color = tint;
-                    }
-                    if let Some(opacity) = style_opacity(style_props) {
-                        image_node.color.set_alpha(opacity);
-                    }
-                }
-                cmd.insert(image_node);
-            }
-            cmd
-        }
-
-        "bevy-text" => {
-            // Text node with content
-            let content = props.content.as_deref().unwrap_or("");
-            let mut cmd = commands.spawn((
-                Text::new(content.to_string()),
-                ReactNode { node_id },
-                ReactTextNode,
-            ));
-
-            // Apply text styling
-            if let Some(ref style_props) = props.style {
-                apply_text_style(&mut cmd, style_props, asset_server, fallback_font);
-            } else if let Some(font) = fallback_font {
-                cmd.insert(TextFont {
-                    font: font.clone(),
-                    ..default()
-                });
-            }
-
-            cmd
-        }
+        "bevy-image" => commands.spawn((style, ReactNode { node_id })),
+        "bevy-text" => commands.spawn((Text::default(), ReactNode { node_id }, ReactTextNode)),
 
         "bevy-node" => {
             // Regular node
@@ -346,29 +288,8 @@ fn handle_create_node(
     // Apply interaction component if needed
     entity_commands.insert(Interaction::default());
 
-    // Apply visual components (common for non-text nodes)
-    if node_type != "bevy-text"
-        && let Some(ref style_props) = props.style
-    {
-        apply_visual_style(&mut entity_commands, style_props);
-    }
-
-    // Apply ZIndex if specified
-    if let Some(ref style_props) = props.style
-        && let Some(z) = style_props.z_index
-    {
-        entity_commands.insert(ZIndex(z));
-    }
-
-    // Host-side hover/pressed/focused + transitions
-    if let Some(ref style_props) = props.style
-        && style_props.has_interaction_styles()
-    {
-        entity_commands.insert(ReactStyleState::from_props(style_props));
-    }
-
     let entity = entity_commands.id();
-    drop(entity_commands);
+    queue_props(commands, entity, props, fallback_font);
     context.nodes.insert(node_id, entity);
     components_registry::sync_bundle_names(commands, entity_map, entity, node_id, props_json);
 
@@ -389,23 +310,22 @@ fn handle_create_text(
     node_id: u64,
     content: &str,
 ) {
-    let mut cmd = commands.spawn((
+    let cmd = commands.spawn((
         Text::new(content.to_string()),
         ReactNode { node_id },
         ReactTextNode,
     ));
-    if let Some(font) = fallback_font {
-        cmd.insert(TextFont {
-            font: font.clone(),
-            ..default()
-        });
-    }
     let entity = cmd.id();
-    drop(cmd);
+    queue_props(commands, entity, NodeProps::default(), fallback_font);
 
     context.nodes.insert(node_id, entity);
     components_registry::sync_bundle_names(commands, entity_map, entity, node_id, "{}");
-    log::debug!("Created text node: id={} entity={:?} text={}", node_id, entity, content);
+    log::debug!(
+        "Created text node: id={} entity={:?} text={}",
+        node_id,
+        entity,
+        content
+    );
 }
 
 /// Append a child to a parent
@@ -427,6 +347,7 @@ fn handle_append_child(
     match (parent_entity, child_entity) {
         (Some(parent), Some(child)) => {
             commands.entity(parent).add_child(child);
+            commands.queue(move |world: &mut World| refresh_inheritance(world, child));
             log::debug!(
                 "Appended child: parent={:?} child={:?}",
                 parent_id,
@@ -454,6 +375,7 @@ fn handle_remove_child(
 
     if let Some(child) = child_entity {
         commands.entity(child).remove_parent_in_place();
+        commands.queue(move |world: &mut World| refresh_inheritance(world, child));
         log::debug!("Removed child: parent={} child={:?}", parent_id, child_id);
     } else {
         log::warn!(
@@ -467,110 +389,18 @@ fn handle_remove_child(
 fn handle_update_node(
     commands: &mut Commands,
     context: &ReactContext,
-    asset_server: &AssetServer,
     fallback_font: Option<&Handle<Font>>,
     entity_map: &ReactEntityMap,
     node_id: u64,
     props_json: &str,
-    is_text: bool,
 ) {
     let Some(entity) = context.nodes.get(&node_id).copied() else {
         log::warn!("Failed to update node: id={} (entity not found)", node_id);
         return;
     };
 
-    let props = parse_props(props_json);
-
-    if is_text {
-        // Text nodes: only Text / TextColor / TextFont / layout — never BackgroundColor
-        if let Some(ref content) = props.content {
-            commands.entity(entity).insert(Text::new(content.clone()));
-        }
-        match props.style.as_ref() {
-            Some(style_props) => {
-                apply_text_style_commands(
-                    commands,
-                    entity,
-                    style_props,
-                    asset_server,
-                    fallback_font,
-                );
-            }
-            None => {
-                commands.entity(entity).remove::<TextColor>();
-                commands.entity(entity).remove::<TextLayout>();
-                match fallback_font {
-                    Some(font) => {
-                        commands.entity(entity).insert(TextFont {
-                            font: font.clone(),
-                            ..default()
-                        });
-                    }
-                    None => {
-                        commands.entity(entity).remove::<TextFont>();
-                    }
-                }
-            }
-        }
-        components_registry::sync_bundle_names(commands, entity_map, entity, node_id, props_json);
-        log::debug!("Updated text node: id={}", node_id);
-        return;
-    }
-
-    match props.style.as_ref() {
-        Some(style_props) => {
-            let style = json_to_style(style_props);
-            commands.entity(entity).insert(style);
-            apply_visual_style_commands(commands, entity, style_props);
-
-            // ZIndex
-            match style_props.z_index {
-                Some(z) => {
-                    commands.entity(entity).insert(ZIndex(z));
-                }
-                None => {
-                    commands.entity(entity).remove::<ZIndex>();
-                }
-            }
-        }
-        None => {
-            // Entire style prop cleared — drop optional visual overrides and reset layout
-            commands.entity(entity).insert(Node::default());
-            commands.entity(entity).remove::<BackgroundColor>();
-            commands.entity(entity).remove::<BorderColor>();
-            commands.entity(entity).remove::<BorderRadius>();
-            commands.entity(entity).remove::<BoxShadow>();
-            commands.entity(entity).remove::<BackgroundGradient>();
-            commands.entity(entity).remove::<ZIndex>();
-            commands.entity(entity).remove::<Visibility>();
-            commands.entity(entity).remove::<Pickable>();
-            commands.entity(entity).remove::<FocusPolicy>();
-        }
-    }
-
-    sync_react_style_state(commands, entity, props.style.as_ref());
-
-    // Sync headless widget value/checked/disabled from React props.
+    queue_props(commands, entity, parse_props(props_json), fallback_font);
     sync_widget_props(commands, entity, props_json.to_string());
-
-    // Update image if provided
-    if let Some(image_path) = props.src.clone().or(props.image.clone()) {
-        let image_handle: Handle<Image> = asset_server.load(image_path);
-        let mut image_node = ImageNode::new(image_handle);
-        if let Some(ref style_props) = props.style {
-            if let Some(mode) = style_object_fit(style_props) {
-                image_node.image_mode = mode;
-            }
-            if let Some(tint) = style_tint(style_props) {
-                image_node.color = tint;
-            }
-            if let Some(opacity) = style_opacity(style_props) {
-                image_node.color.set_alpha(opacity);
-            }
-        }
-        commands.entity(entity).insert(image_node);
-    }
-
     components_registry::sync_bundle_names(commands, entity_map, entity, node_id, props_json);
     log::debug!("Updated node: id={}", node_id);
 }
@@ -616,7 +446,9 @@ fn handle_destroy_node(
         collect_entity_subtree(world, entity, &mut subtree);
 
         if let Some(mut ctx) = world.get_mut::<ReactContext>(context_entity) {
-            ctx.nodes.retain(|_, mapped| !subtree.contains(mapped));
+            let removed: bevy::platform::collections::HashSet<_> =
+                subtree.iter().copied().collect();
+            ctx.nodes.retain(|_, mapped| !removed.contains(mapped));
         }
 
         components_registry::forget_entities(&entity_map, &subtree);
@@ -635,11 +467,13 @@ fn handle_destroy_node(
 }
 
 fn collect_entity_subtree(world: &World, entity: Entity, out: &mut Vec<Entity>) {
+    let mut index = out.len();
     out.push(entity);
-    if let Some(children) = world.get::<Children>(entity) {
-        for child in children.iter() {
-            collect_entity_subtree(world, child, out);
+    while let Some(&current) = out.get(index) {
+        if let Some(children) = world.get::<Children>(current) {
+            out.extend(children.iter());
         }
+        index += 1;
     }
 }
 
@@ -678,6 +512,7 @@ fn handle_insert_before(
                     .unwrap_or(children.len());
 
                 world.entity_mut(parent).insert_children(index, &[child]);
+                refresh_inheritance(world, child);
             });
             log::debug!(
                 "Inserted child {} before {} in parent {}",
@@ -724,11 +559,15 @@ fn handle_clear_container(
             return;
         }
 
-        if let Some(mut ctx) = world.get_mut::<ReactContext>(context_entity) {
-            ctx.nodes.retain(|_, entity| !children.contains(entity));
+        let mut subtree = Vec::new();
+        for &child in &children {
+            collect_entity_subtree(world, child, &mut subtree);
         }
-
-        components_registry::forget_entities(&entity_map, &children);
+        let removed: bevy::platform::collections::HashSet<_> = subtree.iter().copied().collect();
+        if let Some(mut ctx) = world.get_mut::<ReactContext>(context_entity) {
+            ctx.nodes.retain(|_, entity| !removed.contains(entity));
+        }
+        components_registry::forget_entities(&entity_map, &subtree);
 
         for entity in children {
             if world.get_entity(entity).is_ok() {
@@ -739,240 +578,29 @@ fn handle_clear_container(
     });
 }
 
-fn apply_visual_style(entity_commands: &mut EntityCommands, style_props: &StyleProps) {
-    match style_props.background_color.as_deref().and_then(parse_color) {
-        Some(mut color) => {
-            if let Some(opacity) = style_opacity(style_props) {
-                color.set_alpha(opacity);
-            }
-            entity_commands.insert(BackgroundColor(color));
-        }
-        None => {
-            // Opacity without an explicit background still needs a carrier color.
-            if let Some(opacity) = style_opacity(style_props) {
-                let mut color = Color::WHITE;
-                color.set_alpha(opacity);
-                entity_commands.insert(BackgroundColor(color));
-            }
-        }
-    }
-
-    if let Some(border_color) = style_to_border_color(style_props) {
-        entity_commands.insert(border_color);
-    }
-    if let Some(radius) = style_to_border_radius(style_props) {
-        entity_commands.insert(radius);
-    }
-    if let Some(shadow) = style_to_box_shadow(style_props) {
-        entity_commands.insert(shadow);
-    }
-    if let Some(gradient) = style_to_background_gradient(style_props) {
-        entity_commands.insert(gradient);
-    }
-    if let Some(d) = style_props.display.as_deref()
-        && d.eq_ignore_ascii_case("none")
-    {
-        entity_commands.insert(Visibility::Hidden);
-    }
-
-    apply_pointer_events(entity_commands, style_props);
-}
-
-fn apply_pointer_events(entity_commands: &mut EntityCommands, style_props: &StyleProps) {
-    match style_pointer_events(style_props) {
-        Some(PointerEvents::None) => {
-            entity_commands.insert(Pickable::IGNORE);
-            entity_commands.insert(FocusPolicy::Pass);
-        }
-        Some(PointerEvents::Auto) => {
-            // Explicit auto: restore default blocking / hoverable behavior.
-            entity_commands.remove::<Pickable>();
-            entity_commands.insert(FocusPolicy::Block);
-        }
-        None => {}
-    }
-}
-
-fn apply_pointer_events_commands(
+/// Inspect the entity when the command runs. A text node can be created and
+/// updated in one commit, before the next ECS query sees the Text component.
+fn queue_props(
     commands: &mut Commands,
     entity: Entity,
-    style_props: &StyleProps,
+    props: NodeProps,
+    fallback: Option<&Handle<Font>>,
 ) {
-    match style_pointer_events(style_props) {
-        Some(PointerEvents::None) => {
-            commands.entity(entity).insert(Pickable::IGNORE);
-            commands.entity(entity).insert(FocusPolicy::Pass);
+    let fallback = fallback.cloned();
+    sync_react_style_state(commands, entity, props.style.as_ref());
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(entity).is_err() {
+            return;
         }
-        Some(PointerEvents::Auto) => {
-            commands.entity(entity).remove::<Pickable>();
-            commands.entity(entity).insert(FocusPolicy::Block);
+        if let Some(content) = props.content
+            && let Some(mut text) = world.get_mut::<Text>(entity)
+        {
+            text.set_if_neq(Text::new(content));
         }
-        None => {
-            commands.entity(entity).remove::<Pickable>();
-            commands.entity(entity).remove::<FocusPolicy>();
+        if let Some(path) = props.src.or(props.image) {
+            let image = world.resource::<AssetServer>().load(path);
+            world.entity_mut(entity).insert(ImageNode::new(image));
         }
-    }
-}
-
-fn apply_visual_style_commands(commands: &mut Commands, entity: Entity, style_props: &StyleProps) {
-    match style_props.background_color.as_deref().and_then(parse_color) {
-        Some(mut color) => {
-            if let Some(opacity) = style_opacity(style_props) {
-                color.set_alpha(opacity);
-            }
-            commands.entity(entity).insert(BackgroundColor(color));
-        }
-        None => {
-            if style_opacity(style_props).is_none() {
-                commands.entity(entity).remove::<BackgroundColor>();
-            } else if let Some(opacity) = style_opacity(style_props) {
-                let mut color = Color::WHITE;
-                color.set_alpha(opacity);
-                commands.entity(entity).insert(BackgroundColor(color));
-            }
-        }
-    }
-
-    match style_to_border_color(style_props) {
-        Some(border_color) => {
-            commands.entity(entity).insert(border_color);
-        }
-        None => {
-            commands.entity(entity).remove::<BorderColor>();
-        }
-    }
-    match style_to_border_radius(style_props) {
-        Some(radius) => {
-            commands.entity(entity).insert(radius);
-        }
-        None => {
-            commands.entity(entity).remove::<BorderRadius>();
-        }
-    }
-    match style_to_box_shadow(style_props) {
-        Some(shadow) => {
-            commands.entity(entity).insert(shadow);
-        }
-        None => {
-            commands.entity(entity).remove::<BoxShadow>();
-        }
-    }
-    match style_to_background_gradient(style_props) {
-        Some(gradient) => {
-            commands.entity(entity).insert(gradient);
-        }
-        None => {
-            commands.entity(entity).remove::<BackgroundGradient>();
-        }
-    }
-
-    match style_props.display.as_deref() {
-        Some(d) if d.eq_ignore_ascii_case("none") => {
-            commands.entity(entity).insert(Visibility::Hidden);
-        }
-        _ => {
-            commands.entity(entity).remove::<Visibility>();
-        }
-    }
-
-    apply_pointer_events_commands(commands, entity, style_props);
-}
-
-fn apply_text_style(
-    cmd: &mut EntityCommands,
-    style_props: &StyleProps,
-    asset_server: &AssetServer,
-    fallback_font: Option<&Handle<Font>>,
-) {
-    if let Some(ref color_str) = style_props.color
-        && let Some(mut color) = parse_color(color_str)
-    {
-        if let Some(opacity) = style_opacity(style_props) {
-            color.set_alpha(opacity);
-        }
-        cmd.insert(TextColor(color));
-    }
-
-    let mut text_font = TextFont::default();
-    let mut has_font = false;
-    if let Some(ref font_size) = style_props.font_size
-        && let Val::Px(px) = parse_val(&font_size.0)
-    {
-        text_font.font_size = px;
-        has_font = true;
-    }
-    if let Some(path) = style_font_family(style_props) {
-        text_font.font = asset_server.load(path);
-        has_font = true;
-    } else if let Some(font) = fallback_font {
-        text_font.font = font.clone();
-        has_font = true;
-    }
-    if let Some(lh) = style_line_height(style_props) {
-        text_font.line_height = lh;
-        has_font = true;
-    }
-    if has_font {
-        cmd.insert(text_font);
-    }
-
-    if let Some(justify) = style_text_align(style_props) {
-        cmd.insert(TextLayout::new_with_justify(justify));
-    }
-}
-
-fn apply_text_style_commands(
-    commands: &mut Commands,
-    entity: Entity,
-    style_props: &StyleProps,
-    asset_server: &AssetServer,
-    fallback_font: Option<&Handle<Font>>,
-) {
-    match style_props.color.as_deref().and_then(parse_color) {
-        Some(mut color) => {
-            if let Some(opacity) = style_opacity(style_props) {
-                color.set_alpha(opacity);
-            }
-            commands.entity(entity).insert(TextColor(color));
-        }
-        None => {
-            commands.entity(entity).remove::<TextColor>();
-        }
-    }
-
-    let mut text_font = TextFont::default();
-    let mut has_font = false;
-    if let Some(font_size) = style_props.font_size.as_ref()
-        && let Val::Px(px) = parse_val(&font_size.0)
-    {
-        text_font.font_size = px;
-        has_font = true;
-    }
-    if let Some(path) = style_font_family(style_props) {
-        text_font.font = asset_server.load(path);
-        has_font = true;
-    } else if let Some(font) = fallback_font {
-        text_font.font = font.clone();
-        has_font = true;
-    }
-    if let Some(lh) = style_line_height(style_props) {
-        text_font.line_height = lh;
-        has_font = true;
-    }
-    if has_font {
-        commands.entity(entity).insert(text_font);
-    } else {
-        commands.entity(entity).remove::<TextFont>();
-    }
-
-    match style_text_align(style_props) {
-        Some(justify) => {
-            commands
-                .entity(entity)
-                .insert(TextLayout::new_with_justify(justify));
-        }
-        None => {
-            commands.entity(entity).remove::<TextLayout>();
-        }
-    }
+        apply_style(world, entity, &props.style.unwrap_or_default(), fallback);
+    });
 }

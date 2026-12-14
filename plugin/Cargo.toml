@@ -2,6 +2,7 @@
 name = "bevy_react"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.90"
 description = "A React renderer for Bevy UI"
 license = "MIT"
 repository = "https://github.com/jhead/bevy-react"
@@ -9,8 +10,17 @@ keywords = ["bevy", "react", "ui", "gamedev"]
 categories = ["gui", "game-development"]
 readme = "../README.md"
 
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
+
 [dependencies]
-bevy = { version = "0.17.3", features = ["experimental_bevy_ui_widgets"] }
+accesskit = "0.21"
+bevy = { version = "0.17.3", default-features = false, features = [
+    "std", "bevy_asset", "bevy_camera", "bevy_input_focus", "bevy_picking",
+    "bevy_sprite", "bevy_text", "bevy_ui", "bevy_ui_picking_backend",
+    "bevy_window", "experimental_bevy_ui_widgets",
+] }
 boa_engine = "0.21.0"
 boa_gc = "0.21.0"
 boa_runtime = "0.21.0"
@@ -36,8 +46,7 @@ ts-rs = { version = "12.0", optional = true, default-features = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1.48", features = ["full"] }
 tokio-tungstenite = { version = "0.28.0", optional = true }
-# blocking: Boa's native job executor uses futures_lite::block_on, which cannot
-# drive Tokio futures — use reqwest's blocking client for globalThis.fetch.
+# The blocking client is used only for development source-map lookups.
 reqwest = { version = "0.12.24", optional = true, features = ["blocking"] }
 
 # WASM dependencies - reqwest uses browser fetch API automatically
@@ -61,8 +70,13 @@ bridge-codegen = ["dep:ts-rs"]
 # Dual-path binary mutation batches (`__react_commit_ops` + BRRP codec).
 # When enabled, TS auto-detects `__react_commit_ops` and uses BRRP by default.
 binary_ops = []
+# Enable the developer error overlay in optimized builds as well.
+error-overlay = []
 
 [[test]]
 name = "binary_ops_soak"
 path = "tests/binary_ops_soak.rs"
 required-features = ["binary_ops"]
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "=0.3.56"

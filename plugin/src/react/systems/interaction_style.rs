@@ -1,21 +1,387 @@
-//! Host-side interaction styling: merge hover/pressed/focused/checked overrides and
-//! apply simple color/opacity transitions without React round-trips.
-
+//! One application path for initial styles, updates and host interaction states.
+//! Colors are cached before opacity so reparenting and fades never compound alpha.
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::text::TextColor;
-use bevy::ui::{Checked, FocusPolicy};
+use bevy::text::{Justify, LineBreak, LineHeight};
+use bevy::ui::widget::NodeImageMode;
+use bevy::ui::{Checked, FocusPolicy, Gradient, Val2, widget::TextShadow};
 
+use super::types::{FocusedNode, ReactNode, ReactStyleState, ReactTextNode};
 use crate::react::style::{
-    json_to_style, parse_color, resolve_interaction_style, style_opacity, style_pointer_events,
-    style_to_background_gradient, style_to_border_color, style_to_border_radius,
-    style_to_box_shadow, PointerEvents, StyleProps,
-};
-use crate::react::systems::types::{
-    ColorAnim, FloatAnim, FocusedNode, ReactNode, ReactStyleState, StyleAnimationState,
+    PointerEvents, StyleProps, StyleTransitions, json_to_style, parse_color, parse_hue, parse_val,
+    resolve_interaction_style, style_font_family, style_image_mode, style_line_break,
+    style_line_height, style_opacity, style_pointer_events, style_text_align, style_text_shadow,
+    style_tint, style_to_background_gradient, style_to_border_color, style_to_border_radius,
+    style_to_box_shadow,
 };
 
-/// Each frame: resolve interaction overrides, advance transitions, apply styles.
+/// Resolved values that can be interpolated without reparsing CSS on each frame.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    background: Color,
+    border: BorderColor,
+    color: Option<Color>,
+    tint: Color,
+    opacity: f32,
+    scale: f32,
+    rotation: f32,
+    translation: Val2,
+}
+
+impl Frame {
+    fn from_props(props: &StyleProps) -> Self {
+        let offset = |value: &Option<crate::react::style::CssValue>| {
+            value.as_ref().map_or(Val::ZERO, |v| parse_val(&v.0))
+        };
+        Self {
+            background: props
+                .background_color
+                .as_deref()
+                .and_then(parse_color)
+                .unwrap_or(Color::NONE),
+            border: style_to_border_color(props).unwrap_or_default(),
+            color: props.color.as_deref().and_then(parse_color),
+            tint: style_tint(props).unwrap_or(Color::WHITE),
+            opacity: style_opacity(props).unwrap_or(1.0),
+            scale: props.scale.unwrap_or(1.0),
+            rotation: props
+                .rotate
+                .as_ref()
+                .and_then(|v| parse_hue(&v.0))
+                .unwrap_or(0.0),
+            translation: Val2::new(offset(&props.translate_x), offset(&props.translate_y)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Tween {
+    from: Frame,
+    to: Frame,
+    elapsed: f32,
+}
+
+fn blend_color(from: Color, to: Color, t: f32) -> Color {
+    if t >= 1. {
+        return to;
+    }
+    if t <= 0. {
+        return from;
+    }
+    Color::Srgba(from.to_srgba().mix(&to.to_srgba(), t))
+}
+
+fn blend_length(from: Val, to: Val, t: f32) -> Val {
+    match (from, to) {
+        (Val::Px(a), Val::Px(b)) => Val::Px(a + (b - a) * t),
+        (Val::Percent(a), Val::Percent(b)) => Val::Percent(a + (b - a) * t),
+        _ => to,
+    }
+}
+
+impl Tween {
+    fn sample(&self, transition: &StyleTransitions, inherited_color: Color) -> (Frame, bool) {
+        let mut running = false;
+        let mut progress = |name, changed| {
+            let t = transition.progress(name, self.elapsed);
+            running |= changed && t < 1.;
+            t
+        };
+        let from = self.from;
+        let to = self.to;
+        let mut frame = to;
+        frame.background = blend_color(
+            from.background,
+            to.background,
+            progress("backgroundColor", from.background != to.background),
+        );
+        let border = progress("borderColor", from.border != to.border);
+        frame.border = BorderColor {
+            top: blend_color(from.border.top, to.border.top, border),
+            bottom: blend_color(from.border.bottom, to.border.bottom, border),
+            left: blend_color(from.border.left, to.border.left, border),
+            right: blend_color(from.border.right, to.border.right, border),
+        };
+        if from.color != to.color {
+            let t = progress("color", true);
+            if t < 1. {
+                frame.color = Some(blend_color(
+                    from.color.unwrap_or(inherited_color),
+                    to.color.unwrap_or(inherited_color),
+                    t,
+                ));
+            }
+        }
+        frame.tint = blend_color(from.tint, to.tint, progress("tint", from.tint != to.tint));
+        frame.opacity = from.opacity
+            + (to.opacity - from.opacity) * progress("opacity", from.opacity != to.opacity);
+        frame.scale =
+            from.scale + (to.scale - from.scale) * progress("scale", from.scale != to.scale);
+        frame.rotation = from.rotation
+            + (to.rotation - from.rotation) * progress("rotate", from.rotation != to.rotation);
+        frame.translation.x = blend_length(
+            from.translation.x,
+            to.translation.x,
+            progress("translateX", from.translation.x != to.translation.x),
+        );
+        frame.translation.y = blend_length(
+            from.translation.y,
+            to.translation.y,
+            progress("translateY", from.translation.y != to.translation.y),
+        );
+        (if running { frame } else { to }, running)
+    }
+}
+
+/// The subset that passes through React containers to descendants.
+#[derive(Clone, PartialEq, Component)]
+struct Inherited {
+    opacity: f32,
+    color: Color,
+    font: TextFont,
+    justify: Justify,
+    linebreak: LineBreak,
+}
+
+impl Default for Inherited {
+    fn default() -> Self {
+        Self {
+            opacity: 1.,
+            color: Color::WHITE,
+            font: default(),
+            justify: default(),
+            linebreak: default(),
+        }
+    }
+}
+
+#[derive(Component, Clone)]
+struct LocalPaint {
+    frame: Frame,
+    fallback: Option<Handle<Font>>,
+    font: Option<Handle<Font>>,
+    size: Option<f32>,
+    line_height: Option<LineHeight>,
+    justify: Option<Justify>,
+    linebreak: Option<LineBreak>,
+    shadow: Option<BoxShadow>,
+    text_shadow: Option<TextShadow>,
+    gradient: Option<BackgroundGradient>,
+}
+
+fn inherited_parent(world: &World, entity: Entity) -> Option<&Inherited> {
+    world
+        .get::<ChildOf>(entity)
+        .and_then(|p| world.get::<Inherited>(p.parent()))
+}
+
+/// Re-evaluate only the subtree affected by a change to inherited styles.
+pub(super) fn refresh_inheritance(world: &mut World, entity: Entity) {
+    let mut stack = vec![entity];
+    while let Some(current) = stack.pop() {
+        let Some(paint) = world.get::<LocalPaint>(current).cloned() else {
+            continue;
+        };
+        let mut inherited = inherited_parent(world, current)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut initial = Inherited::default();
+                if let Some(font) = paint.fallback {
+                    initial.font.font = font;
+                }
+                initial
+            });
+        let frame = paint.frame;
+        inherited.opacity *= frame.opacity;
+        if let Some(color) = frame.color {
+            inherited.color = color;
+        }
+        if let Some(font) = paint.font {
+            inherited.font.font = font;
+        }
+        if let Some(size) = paint.size {
+            inherited.font.font_size = size;
+        }
+        if let Some(lh) = paint.line_height {
+            inherited.font.line_height = lh;
+        }
+        if let Some(justify) = paint.justify {
+            inherited.justify = justify;
+        }
+        if let Some(linebreak) = paint.linebreak {
+            inherited.linebreak = linebreak;
+        }
+        let alpha = |c: Color| c.with_alpha(c.alpha() * inherited.opacity);
+        let mut node = world.entity_mut(current);
+        let border = frame.border;
+        node.insert((
+            BackgroundColor(alpha(frame.background)),
+            BorderColor {
+                top: alpha(border.top),
+                bottom: alpha(border.bottom),
+                left: alpha(border.left),
+                right: alpha(border.right),
+            },
+            UiTransform {
+                scale: Vec2::splat(frame.scale),
+                rotation: Rot2::degrees(frame.rotation),
+                translation: frame.translation,
+            },
+        ));
+        if let Some(mut shadow) = paint.shadow {
+            for layer in &mut shadow.0 {
+                layer.color = alpha(layer.color);
+            }
+            node.insert(shadow);
+        } else if node.contains::<BoxShadow>() {
+            node.remove::<BoxShadow>();
+        }
+        if let Some(mut gradient) = paint.gradient {
+            for layer in &mut gradient.0 {
+                if let Gradient::Linear(linear) = layer {
+                    for stop in &mut linear.stops {
+                        stop.color = alpha(stop.color);
+                    }
+                }
+            }
+            node.insert(gradient);
+        } else if node.contains::<BackgroundGradient>() {
+            node.remove::<BackgroundGradient>();
+        }
+        if let Some(mut image) = node.get_mut::<ImageNode>()
+            && image.color != alpha(frame.tint)
+        {
+            image.color = alpha(frame.tint);
+        }
+        if node.contains::<ReactTextNode>() {
+            node.insert(TextColor(alpha(inherited.color)));
+            // Preserve required components. Avoid invalidating glyph layout on color-only frames.
+            if node.get::<TextFont>() != Some(&inherited.font) {
+                node.insert(inherited.font.clone());
+            }
+            if node.get::<TextLayout>().is_none_or(|layout| {
+                layout.justify != inherited.justify || layout.linebreak != inherited.linebreak
+            }) {
+                node.insert(TextLayout::new(inherited.justify, inherited.linebreak));
+            }
+            if let Some(mut shadow) = paint.text_shadow {
+                shadow.color = alpha(shadow.color);
+                node.insert(shadow);
+            } else if node.contains::<TextShadow>() {
+                node.remove::<TextShadow>();
+            }
+        }
+        if node.get::<Inherited>() != Some(&inherited) {
+            node.insert(inherited);
+            if let Some(children) = node.get::<Children>() {
+                stack.extend(children.iter());
+            }
+        }
+    }
+}
+
+pub(super) fn apply_style(
+    world: &mut World,
+    entity: Entity,
+    props: &StyleProps,
+    fallback: Option<Handle<Font>>,
+) {
+    set_style(world, entity, props, fallback, Frame::from_props(props));
+}
+
+/// Distinguish an image owned by a panel style from the source of an Image element.
+#[derive(Component)]
+struct BackgroundAsset;
+
+fn background_asset(world: &World, entity: Entity, props: &StyleProps) -> Option<Handle<Image>> {
+    if world.get::<ReactTextNode>(entity).is_some()
+        || (world.get::<ImageNode>(entity).is_some()
+            && world.get::<BackgroundAsset>(entity).is_none())
+    {
+        return None;
+    }
+    let path = props.background_image.as_deref()?.trim();
+    if path.is_empty() || path.eq_ignore_ascii_case("none") || path.contains('(') {
+        return None;
+    }
+    let path = bevy::asset::AssetPath::try_parse(path).ok()?.into_owned();
+    Some(world.resource::<AssetServer>().load(path))
+}
+
+fn set_style(
+    world: &mut World,
+    entity: Entity,
+    props: &StyleProps,
+    fallback: Option<Handle<Font>>,
+    frame: Frame,
+) {
+    let paint = LocalPaint {
+        frame,
+        fallback,
+        font: style_font_family(props).map(|path| world.resource::<AssetServer>().load(path)),
+        size: props
+            .font_size
+            .as_ref()
+            .and_then(|v| match parse_val(&v.0) {
+                Val::Px(px) => Some(px),
+                _ => None,
+            }),
+        line_height: style_line_height(props),
+        justify: style_text_align(props),
+        linebreak: style_line_break(props),
+        text_shadow: style_text_shadow(props),
+        shadow: style_to_box_shadow(props),
+        gradient: style_to_background_gradient(props),
+    };
+    let background = background_asset(world, entity, props);
+    let Ok(mut node) = world.get_entity_mut(entity) else {
+        return;
+    };
+    let layout = json_to_style(props);
+    let visibility = if layout.display == Display::None {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    if node.get::<Node>() != Some(&layout) {
+        node.insert(layout);
+    }
+    node.insert((
+        paint,
+        visibility,
+        style_to_border_radius(props).unwrap_or_default(),
+        ZIndex(props.z_index.unwrap_or_default()),
+    ));
+    match style_pointer_events(props) {
+        Some(PointerEvents::None) => {
+            node.insert((Pickable::IGNORE, FocusPolicy::Pass));
+        }
+        policy => {
+            if node.contains::<Pickable>() {
+                node.remove::<Pickable>();
+            }
+            node.insert(if policy.is_some() {
+                FocusPolicy::Block
+            } else {
+                FocusPolicy::default()
+            });
+        }
+    }
+    if let Some(handle) = background {
+        let mut image = ImageNode::new(handle);
+        image.image_mode = style_image_mode(props).unwrap_or(NodeImageMode::Stretch);
+        node.insert((image, BackgroundAsset));
+    } else if node.contains::<BackgroundAsset>() {
+        node.remove::<(ImageNode, BackgroundAsset)>();
+    } else if let Some(mut image) = node.get_mut::<ImageNode>() {
+        image.image_mode = style_image_mode(props).unwrap_or_default();
+    }
+    refresh_inheritance(world, entity);
+}
+
+/// Apply changed interaction styles and advance active transitions. Settled nodes
+/// do no parsing, allocation or ECS writes.
+#[allow(clippy::type_complexity)]
 pub fn apply_interaction_styles(
     mut commands: Commands,
     time: Res<Time>,
@@ -24,345 +390,88 @@ pub fn apply_interaction_styles(
         Entity,
         Option<&Interaction>,
         Option<&Hovered>,
-        Option<&Checked>,
+        Has<Checked>,
         &ReactNode,
         &mut ReactStyleState,
-        Option<&BackgroundColor>,
-        Option<&BorderColor>,
-        Option<&TextColor>,
     )>,
 ) {
     let dt = time.delta_secs();
-
-    for (entity, interaction, hovered, checked, react_node, mut state, bg, border, text_color) in
-        &mut query
-    {
-        let is_focused =
-            focused.entity == Some(entity) || focused.node_id == Some(react_node.node_id);
-        let interaction = interaction.copied().unwrap_or(Interaction::None);
-        let is_checked = checked.is_some();
-        let is_hovered = hovered.map(|h| h.get()).unwrap_or(false);
-
-        let target = resolve_interaction_style(
-            &state.base,
-            state.hover.as_ref(),
-            state.pressed.as_ref(),
-            state.focused.as_ref(),
-            state.checked.as_ref(),
-            interaction,
-            is_focused,
-            is_checked,
-            is_hovered,
-        );
-
-        let transition = state.transition.clone();
-        let displayed = advance_and_build_displayed(
-            &mut state.anim,
-            &transition,
-            &target,
-            bg.map(|c| c.0),
-            border.and_then(|b| uniform_border_color(b)),
-            text_color.map(|c| c.0),
-            dt,
-        );
-
-        apply_resolved_style(&mut commands, entity, &displayed);
-    }
-}
-
-fn uniform_border_color(border: &BorderColor) -> Option<Color> {
-    let t = border.top;
-    if colors_approx_eq(t, border.right)
-        && colors_approx_eq(t, border.bottom)
-        && colors_approx_eq(t, border.left)
-    {
-        Some(t)
-    } else {
-        Some(t)
-    }
-}
-
-fn colors_approx_eq(a: Color, b: Color) -> bool {
-    let a = a.to_srgba();
-    let b = b.to_srgba();
-    (a.red - b.red).abs() < 0.001
-        && (a.green - b.green).abs() < 0.001
-        && (a.blue - b.blue).abs() < 0.001
-        && (a.alpha - b.alpha).abs() < 0.001
-}
-
-fn advance_and_build_displayed(
-    anim: &mut StyleAnimationState,
-    transition: &crate::react::style::StyleTransitions,
-    target: &StyleProps,
-    current_bg: Option<Color>,
-    current_border: Option<Color>,
-    current_text: Option<Color>,
-    dt: f32,
-) -> StyleProps {
-    let mut displayed = target.clone();
-
-    let target_bg = target.background_color.as_deref().and_then(parse_color);
-    let bg = step_color_anim(
-        &mut anim.background_color,
-        target_bg,
-        transition.duration_secs("backgroundColor"),
-        current_bg,
-        dt,
-    );
-    if let Some(c) = bg {
-        displayed.background_color = Some(color_to_css(c));
-    }
-
-    let target_border = target.border_color.as_deref().and_then(parse_color);
-    let border = step_color_anim(
-        &mut anim.border_color,
-        target_border,
-        transition.duration_secs("borderColor"),
-        current_border,
-        dt,
-    );
-    if let Some(c) = border {
-        displayed.border_color = Some(color_to_css(c));
-    }
-
-    let target_text = target.color.as_deref().and_then(parse_color);
-    let text = step_color_anim(
-        &mut anim.color,
-        target_text,
-        transition.duration_secs("color"),
-        current_text,
-        dt,
-    );
-    if let Some(c) = text {
-        displayed.color = Some(color_to_css(c));
-    }
-
-    let target_opacity = style_opacity(target);
-    let current_opacity = current_bg.map(|c| c.to_srgba().alpha);
-    let opacity = step_float_anim(
-        &mut anim.opacity,
-        target_opacity,
-        transition.duration_secs("opacity"),
-        current_opacity,
-        dt,
-    );
-    if let Some(o) = opacity {
-        displayed.opacity = Some(crate::react::style::CssScalar(o.to_string()));
-    }
-
-    displayed
-}
-
-fn step_color_anim(
-    track: &mut Option<ColorAnim>,
-    target: Option<Color>,
-    duration: Option<f32>,
-    current: Option<Color>,
-    dt: f32,
-) -> Option<Color> {
-    let Some(target) = target else {
-        *track = None;
-        return None;
-    };
-
-    let duration = duration.unwrap_or(0.0);
-
-    match track.as_mut() {
-        Some(anim) if colors_approx_eq(anim.to, target) => {
-            anim.elapsed += dt;
-            Some(anim.current())
+    for (entity, input, hovered, checked, node, mut state) in &mut query {
+        // Legacy Bevy Interaction may still report hits through FocusPolicy::Pass.
+        let ignore = state
+            .base
+            .pointer_events
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"));
+        let interaction = if ignore {
+            Interaction::None
+        } else {
+            input.copied().unwrap_or_default()
+        };
+        let is_focused = focused
+            .entity
+            .map_or(focused.node_id == Some(node.node_id), |id| id == entity);
+        let is_hovered = !ignore && hovered.is_some_and(|h| h.get());
+        let flags = (interaction, is_focused, checked, is_hovered);
+        let changed = state.anim.flags != flags;
+        if !changed && state.anim.tween.is_none() {
+            continue;
         }
-        Some(anim) => {
-            let from = anim.current();
-            if duration <= 0.0 {
-                *track = None;
-                return Some(target);
-            }
-            *track = Some(ColorAnim {
-                from,
-                to: target,
-                elapsed: 0.0,
-                duration,
-            });
-            Some(from)
-        }
-        None => {
-            if duration <= 0.0 {
-                return Some(target);
-            }
-            let from = current.unwrap_or(target);
-            if colors_approx_eq(from, target) {
-                return Some(target);
-            }
-            *track = Some(ColorAnim {
-                from,
-                to: target,
-                elapsed: 0.0,
-                duration,
-            });
-            Some(from)
-        }
-    }
-}
-
-fn step_float_anim(
-    track: &mut Option<FloatAnim>,
-    target: Option<f32>,
-    duration: Option<f32>,
-    current: Option<f32>,
-    dt: f32,
-) -> Option<f32> {
-    let Some(target) = target else {
-        *track = None;
-        return None;
-    };
-
-    let duration = duration.unwrap_or(0.0);
-
-    match track.as_mut() {
-        Some(anim) if (anim.to - target).abs() < 0.0001 => {
-            anim.elapsed += dt;
-            Some(anim.current())
-        }
-        Some(anim) => {
-            let from = anim.current();
-            if duration <= 0.0 {
-                *track = None;
-                return Some(target);
-            }
-            *track = Some(FloatAnim {
-                from,
-                to: target,
-                elapsed: 0.0,
-                duration,
-            });
-            Some(from)
-        }
-        None => {
-            if duration <= 0.0 {
-                return Some(target);
-            }
-            let from = current.unwrap_or(target);
-            if (from - target).abs() < 0.0001 {
-                return Some(target);
-            }
-            *track = Some(FloatAnim {
-                from,
-                to: target,
-                elapsed: 0.0,
-                duration,
-            });
-            Some(from)
-        }
-    }
-}
-
-fn color_to_css(color: Color) -> String {
-    let c = color.to_srgba();
-    format!(
-        "rgba({}, {}, {}, {})",
-        (c.red * 255.0).round() as u8,
-        (c.green * 255.0).round() as u8,
-        (c.blue * 255.0).round() as u8,
-        c.alpha
-    )
-}
-
-fn apply_resolved_style(commands: &mut Commands, entity: Entity, style_props: &StyleProps) {
-    commands.entity(entity).insert(json_to_style(style_props));
-
-    match style_props.background_color.as_deref().and_then(parse_color) {
-        Some(mut color) => {
-            if let Some(opacity) = style_opacity(style_props) {
-                color.set_alpha(opacity);
-            }
-            commands.entity(entity).insert(BackgroundColor(color));
-        }
-        None => {
-            if let Some(opacity) = style_opacity(style_props) {
-                let mut color = Color::WHITE;
-                color.set_alpha(opacity);
-                commands.entity(entity).insert(BackgroundColor(color));
+        state.anim.flags = flags;
+        let props = changed.then(|| {
+            Box::new(resolve_interaction_style(
+                &state.base,
+                state.hover.as_ref(),
+                state.pressed.as_ref(),
+                state.focused.as_ref(),
+                state.checked.as_ref(),
+                interaction,
+                is_focused,
+                checked,
+                is_hovered,
+            ))
+        });
+        commands.queue(move |world: &mut World| {
+            let Some(paint) = world.get::<LocalPaint>(entity) else {
+                return;
+            };
+            let fallback = paint.fallback.clone();
+            let from = paint.frame;
+            let inherited_color = inherited_parent(world, entity).map_or(Color::WHITE, |s| s.color);
+            let Some(mut state) = world.get_mut::<ReactStyleState>(entity) else {
+                return;
+            };
+            let tween = if let Some(props) = props.as_ref() {
+                Tween {
+                    from,
+                    to: Frame::from_props(props),
+                    elapsed: 0.,
+                }
+            } else if let Some(mut tween) = state.anim.tween.take() {
+                tween.elapsed += dt;
+                tween
             } else {
-                commands.entity(entity).remove::<BackgroundColor>();
+                return;
+            };
+            let (frame, running) = tween.sample(&state.transition, inherited_color);
+            state.anim.tween = running.then_some(tween);
+            if let Some(props) = props {
+                set_style(world, entity, &props, fallback, frame);
+            } else {
+                world.get_mut::<LocalPaint>(entity).unwrap().frame = frame;
+                refresh_inheritance(world, entity);
             }
-        }
-    }
-
-    match style_to_border_color(style_props) {
-        Some(border_color) => {
-            commands.entity(entity).insert(border_color);
-        }
-        None => {
-            commands.entity(entity).remove::<BorderColor>();
-        }
-    }
-    match style_to_border_radius(style_props) {
-        Some(radius) => {
-            commands.entity(entity).insert(radius);
-        }
-        None => {
-            commands.entity(entity).remove::<BorderRadius>();
-        }
-    }
-    match style_to_box_shadow(style_props) {
-        Some(shadow) => {
-            commands.entity(entity).insert(shadow);
-        }
-        None => {
-            commands.entity(entity).remove::<BoxShadow>();
-        }
-    }
-    match style_to_background_gradient(style_props) {
-        Some(gradient) => {
-            commands.entity(entity).insert(gradient);
-        }
-        None => {
-            commands.entity(entity).remove::<BackgroundGradient>();
-        }
-    }
-
-    match style_props.display.as_deref() {
-        Some(d) if d.eq_ignore_ascii_case("none") => {
-            commands.entity(entity).insert(Visibility::Hidden);
-        }
-        _ => {
-            commands.entity(entity).remove::<Visibility>();
-        }
-    }
-
-    match style_pointer_events(style_props) {
-        Some(PointerEvents::None) => {
-            commands.entity(entity).insert(Pickable::IGNORE);
-            commands.entity(entity).insert(FocusPolicy::Pass);
-        }
-        Some(PointerEvents::Auto) => {
-            commands.entity(entity).remove::<Pickable>();
-            commands.entity(entity).insert(FocusPolicy::Block);
-        }
-        None => {}
-    }
-
-    if let Some(z) = style_props.z_index {
-        commands.entity(entity).insert(ZIndex(z));
-    }
-
-    if let Some(ref color_str) = style_props.color
-        && let Some(mut color) = parse_color(color_str)
-    {
-        if let Some(opacity) = style_opacity(style_props) {
-            color.set_alpha(opacity);
-        }
-        commands.entity(entity).insert(TextColor(color));
+        });
     }
 }
 
-/// Insert or remove [`ReactStyleState`] from parsed style props (called from render).
+/// Insert or remove host interaction state when React replaces a style.
 pub fn sync_react_style_state(commands: &mut Commands, entity: Entity, style: Option<&StyleProps>) {
     match style {
         Some(props) if props.has_interaction_styles() => {
-            commands.entity(entity).insert(ReactStyleState::from_props(props));
+            commands
+                .entity(entity)
+                .insert(ReactStyleState::from_props(props));
         }
         _ => {
             commands.entity(entity).remove::<ReactStyleState>();

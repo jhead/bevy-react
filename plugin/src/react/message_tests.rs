@@ -4,7 +4,7 @@ use bevy::prelude::*;
 
 use crate::react::client::ReactClient;
 use crate::react::systems::{
-    process_react_messages, ReactContext, ReactMessageReceiver, ReactRoot, ReactRootMap,
+    ReactContext, ReactMessageReceiver, ReactRoot, ReactRootMap, process_react_messages,
 };
 
 const ROOT_ID: &str = "epic-a-root";
@@ -132,11 +132,12 @@ fn update_clears_background_color_component() {
 
     let entity = *context_nodes(&app).get(&node_id).expect("node mapped");
     assert!(
-        app.world().get::<BackgroundColor>(entity).is_some(),
+        app.world().get::<BackgroundColor>(entity)
+            == Some(&BackgroundColor(Color::srgb(1., 0., 0.))),
         "BackgroundColor should be present after create with backgroundColor"
     );
 
-    // Style update without backgroundColor → component removed
+    // Style update without backgroundColor restores the required component default
     client.update_node(
         ROOT_ID.to_string(),
         node_id,
@@ -145,8 +146,8 @@ fn update_clears_background_color_component() {
     flush(&mut app);
 
     assert!(
-        app.world().get::<BackgroundColor>(entity).is_none(),
-        "BackgroundColor should be removed when prop is cleared"
+        app.world().get::<BackgroundColor>(entity) == Some(&BackgroundColor::default()),
+        "BackgroundColor should return to transparent when prop is cleared"
     );
     assert!(
         entity_alive(&app, entity),
